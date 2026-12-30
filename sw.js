@@ -2,7 +2,7 @@
 // SERVICE WORKER - Signature App PWA
 // Strategie cache-first avec mise a jour reseau
 // =============================================
-const VERSION = 'sig-app-v11';
+const VERSION = 'sig-app-v12';
 const CACHE_STATIC = `${VERSION}-static`;
 const CACHE_RUNTIME = `${VERSION}-runtime`;
 
@@ -13,6 +13,7 @@ const STATIC_ASSETS = [
     './styles.css',
     './app.js',
     './scan-detect.js',
+    './pdf-edit.js',
     './manifest.json',
     './icon.svg',
     './icon-maskable.svg',
