@@ -126,19 +126,24 @@ function resizeCanvas() {
     if (!container) return;
     const containerWidth = container.clientWidth - (isPhone() ? 28 : 40);
 
+    const dpr = canvasDensity();
     if (isMobile()) {
-        signatureCanvas.width = Math.max(200, containerWidth);
-        signatureCanvas.height = isPhone() ? 220 : 240;
+        signatureCanvas.width = Math.round(Math.max(200, containerWidth) * dpr);
+        signatureCanvas.height = Math.round((isPhone() ? 220 : 240) * dpr);
         if (parapheCanvas) {
-            parapheCanvas.width = Math.max(200, containerWidth);
-            parapheCanvas.height = isPhone() ? 160 : 180;
+            parapheCanvas.width = Math.round(Math.max(200, containerWidth) * dpr);
+            parapheCanvas.height = Math.round((isPhone() ? 160 : 180) * dpr);
         }
     } else {
-        signatureCanvas.width = 600;
-        signatureCanvas.height = 200;
+        // Le canvas occupe toute la largeur (CSS) : le dessiner à sa taille
+        // réelle affichée, au format 3:1 (signature) et 8:3 (paraphe)
+        const sw = Math.max(300, signatureCanvas.getBoundingClientRect().width || 600);
+        signatureCanvas.width = Math.round(sw * dpr);
+        signatureCanvas.height = Math.round(sw / 3 * dpr);
         if (parapheCanvas) {
-            parapheCanvas.width = 400;
-            parapheCanvas.height = 150;
+            const pw = Math.max(240, parapheCanvas.getBoundingClientRect().width || 400);
+            parapheCanvas.width = Math.round(pw * dpr);
+            parapheCanvas.height = Math.round(pw * 3 / 8 * dpr);
         }
     }
 
@@ -175,6 +180,19 @@ function resizeCanvas() {
 }
 
 window.addEventListener('load', resizeCanvas);
+// Section signature affichée après coup (largeur 0 au chargement) :
+// redimensionner dès que le canvas prend sa vraie taille à l'écran
+if (typeof ResizeObserver !== 'undefined') {
+    let lastSigW = 0;
+    new ResizeObserver(entries => {
+        const w = Math.round(entries[0].contentRect.width);
+        if (w > 0 && Math.abs(w - lastSigW) > 2) {
+            lastSigW = w;
+            clearTimeout(resizeTimeout);
+            resizeTimeout = setTimeout(resizeCanvas, 60);
+        }
+    }).observe(signatureCanvas);
+}
 window.addEventListener('resize', () => {
     clearTimeout(resizeTimeout);
     resizeTimeout = setTimeout(resizeCanvas, 150);
@@ -438,7 +456,10 @@ async function loadPDF(file) {
     const baseViewport = firstPage.getViewport({ scale: 1 });
     // Scale pour que la page rentre dans le conteneur, avec un minimum de 1.5 pour la qualite
     const fitScale = containerWidth / baseViewport.width;
-    const renderScale = Math.max(1.5, fitScale);
+    // Rendu à la densité réelle de l'écran (net sur téléphone), plafonné
+    const renderScale = Math.min(4, Math.max(1.5, fitScale * Math.min(2, window.devicePixelRatio || 1)));
+    state.renderScale = renderScale;
+    state.pageViewports = {};
 
     state.pageTextRuns = {};
 
@@ -460,6 +481,7 @@ async function loadPDF(file) {
             canvasContext: context,
             viewport: viewport
         }).promise;
+        state.pageViewports[pageNum] = { transform: viewport.transform.slice(), width: viewport.width, height: viewport.height };
 
         // Extraire le texte existant (positions en pixels canvas) pour l'édition inline
         try {
@@ -595,92 +617,183 @@ async function loadImage(file) {
 }
 
 // ==============================================
+// STYLO « ENCRE » : tracé manuscrit à épaisseur variable
+// Comme un vrai stylo : le trait s'affine quand la main accélère et
+// s'épaissit quand elle ralentit (ou appuie, avec un stylet), les courbes
+// sont lissées et la levée de plume s'effile. Surligneur et gomme gardent
+// un trait régulier.
+// ==============================================
+function attachInkCanvas(canvas, context, opts) {
+    let pts = [];            // points du trait en cours (px canvas)
+    let drawing = false;
+    let lastVel = 0;
+    let pointerId = null;
+
+    const toCanvas = (e) => {
+        const rect = canvas.getBoundingClientRect();
+        return {
+            x: (e.clientX - rect.left) * (canvas.width / rect.width),
+            y: (e.clientY - rect.top) * (canvas.height / rect.height),
+            sx: canvas.width / rect.width   // px canvas par px écran
+        };
+    };
+
+    // Largeurs du stylo (px canvas) à partir du réglage d'épaisseur
+    const widths = (sx) => {
+        const base = Math.max(1, opts.getWidth());
+        return { min: (base * 0.28 + 0.3) * sx, max: (base * 1.75 + 1) * sx };
+    };
+
+    // Épaisseur d'un nouveau point : vitesse lissée (et pression d'un
+    // stylet), légère influence de la direction comme une plume, et départ
+    // effilé sur les premiers points
+    const widthFor = (p, prev, e, W) => {
+        const dt = Math.max(1, p.t - prev.t);
+        const dx = p.x - prev.x, dy = p.y - prev.y;
+        const v = Math.hypot(dx, dy) / p.sx / dt;   // px écran / ms
+        lastVel = 0.8 * v + 0.2 * lastVel;
+        let w = Math.max(W.max / (lastVel * 1.9 + 1), W.min);
+        if (e && e.pointerType === 'pen' && e.pressure > 0 && e.pressure !== 0.5) {
+            w = W.min + (W.max - W.min) * Math.pow(e.pressure, 0.75);
+        }
+        w *= 0.8 + 0.2 * Math.abs(Math.sin(Math.atan2(dy, dx) - Math.PI / 4));
+        const ramp = Math.min(1, pts.length / 5);   // attaque de la plume
+        w = W.min + (w - W.min) * (0.45 + 0.55 * ramp);
+        // Pas de saut brusque d'un point à l'autre
+        return prev.w * 0.4 + w * 0.6;
+    };
+
+    // Segment d'encre : points pleins rapprochés le long d'une courbe de
+    // Bézier quadratique, l'épaisseur passant de w1 à w2
+    const stamp = (x0, y0, cx, cy, x1, y1, w1, w2) => {
+        const len = Math.hypot(cx - x0, cy - y0) + Math.hypot(x1 - cx, y1 - cy);
+        const n = Math.max(1, Math.ceil(len * 1.6));
+        context.beginPath();
+        for (let i = 0; i <= n; i++) {
+            const t = i / n, u = 1 - t;
+            const x = u * u * x0 + 2 * u * t * cx + t * t * x1;
+            const y = u * u * y0 + 2 * u * t * cy + t * t * y1;
+            const r = Math.max(0.35, (w1 + (w2 - w1) * t) / 2);
+            context.moveTo(x + r, y);
+            context.arc(x, y, r, 0, Math.PI * 2);
+        }
+        context.fill();
+    };
+
+    const inkSegment = () => {
+        const n = pts.length;
+        context.save();
+        context.globalCompositeOperation = 'source-over';
+        context.globalAlpha = 1;
+        context.fillStyle = opts.getColor();
+        if (n === 2) {
+            const [a, b] = pts;
+            const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+            stamp(a.x, a.y, (a.x + m.x) / 2, (a.y + m.y) / 2, m.x, m.y, a.w, (a.w + b.w) / 2);
+        } else if (n > 2) {
+            const a = pts[n - 3], b = pts[n - 2], c = pts[n - 1];
+            stamp((a.x + b.x) / 2, (a.y + b.y) / 2, b.x, b.y, (b.x + c.x) / 2, (b.y + c.y) / 2,
+                (a.w + b.w) / 2, (b.w + c.w) / 2);
+        }
+        context.restore();
+    };
+
+    // Surligneur / gomme : trait régulier (comportement d'origine)
+    const flatSegment = (a, b) => {
+        applyToolStyle(context, opts.getTool(), opts.getColor(), opts.getWidth() * a.sx);
+        context.beginPath();
+        context.moveTo(a.x, a.y);
+        context.lineTo(b.x, b.y);
+        context.stroke();
+        resetToolStyle(context);
+    };
+
+    const addPoint = (e) => {
+        const c = toCanvas(e);
+        const p = { x: c.x, y: c.y, sx: c.sx, t: e.timeStamp || performance.now() };
+        const prev = pts[pts.length - 1];
+        if (prev && Math.hypot(p.x - prev.x, p.y - prev.y) < 0.6 * c.sx) return;   // bruit
+        if (opts.getTool() !== 'pen') {
+            p.w = 0;
+            if (prev) flatSegment(prev, p);
+            pts.push(p);
+            return;
+        }
+        const W = widths(c.sx);
+        p.w = prev ? widthFor(p, prev, e, W) : W.min * 1.3;
+        pts.push(p);
+        inkSegment();
+    };
+
+    canvas.addEventListener('pointerdown', (e) => {
+        if (e.button !== undefined && e.button > 0) return;
+        e.preventDefault();
+        if (drawing) return;
+        drawing = true;
+        pointerId = e.pointerId;
+        try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignoré */ }
+        opts.onStart();
+        pts = [];
+        lastVel = 0;
+        addPoint(e);
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+        if (!drawing || e.pointerId !== pointerId) return;
+        e.preventDefault();
+        // Événements groupés : tous les points réellement captés par l'écran
+        const list = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+        if (list && list.length) list.forEach(addPoint);
+        else addPoint(e);
+    });
+
+    const end = (e) => {
+        if (!drawing || (e && e.pointerId !== pointerId)) return;
+        drawing = false;
+        if (opts.getTool() === 'pen') {
+            context.save();
+            context.fillStyle = opts.getColor();
+            if (pts.length === 1) {
+                // Simple appui : un point d'encre
+                const p = pts[0];
+                context.beginPath();
+                context.arc(p.x, p.y, Math.max(0.6, p.w * 0.55), 0, Math.PI * 2);
+                context.fill();
+            } else if (pts.length > 1) {
+                // Levée de plume : la fin du trait s'effile
+                const a = pts[pts.length - 2], b = pts[pts.length - 1];
+                const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+                stamp(mx, my, (mx + b.x) / 2, (my + b.y) / 2, b.x, b.y, (a.w + b.w) / 2, b.w * 0.3);
+            }
+            context.restore();
+        }
+        pts = [];
+        opts.onEnd();
+    };
+    canvas.addEventListener('pointerup', end);
+    canvas.addEventListener('pointercancel', end);
+}
+
+// Densité d'affichage : le canvas est dessiné à la résolution réelle de
+// l'écran (2× ou 3× sur téléphone) pour un trait net, y compris dans le PDF
+function canvasDensity() {
+    return Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+}
+
+// ==============================================
 // DESSIN DE LA SIGNATURE (avec undo)
 // ==============================================
-let lastX = 0;
-let lastY = 0;
-
-signatureCanvas.addEventListener('mousedown', startDrawing);
-signatureCanvas.addEventListener('mousemove', draw);
-signatureCanvas.addEventListener('mouseup', stopDrawing);
-signatureCanvas.addEventListener('mouseout', stopDrawing);
-
-signatureCanvas.addEventListener('touchstart', (e) => {
-    e.preventDefault();
-    state.signatureHistory.push(signatureCanvas.toDataURL());
-    const touch = e.touches[0];
-    const rect = signatureCanvas.getBoundingClientRect();
-    const scaleX = signatureCanvas.width / rect.width;
-    const scaleY = signatureCanvas.height / rect.height;
-    lastX = (touch.clientX - rect.left) * scaleX;
-    lastY = (touch.clientY - rect.top) * scaleY;
-    state.isDrawing = true;
-}, { passive: false });
-
-signatureCanvas.addEventListener('touchmove', (e) => {
-    e.preventDefault();
-    if (!state.isDrawing) return;
-    const touch = e.touches[0];
-    const rect = signatureCanvas.getBoundingClientRect();
-    const scaleX = signatureCanvas.width / rect.width;
-    const scaleY = signatureCanvas.height / rect.height;
-    const x = (touch.clientX - rect.left) * scaleX;
-    const y = (touch.clientY - rect.top) * scaleY;
-
-    const w = isMobile() ? Math.max(parseInt(widthInput.value), 2) : parseInt(widthInput.value);
-    applyToolStyle(ctx, state.signatureTool, colorInput.value, w);
-    ctx.beginPath();
-    ctx.moveTo(lastX, lastY);
-    ctx.lineTo(x, y);
-    ctx.stroke();
-    resetToolStyle(ctx);
-    lastX = x;
-    lastY = y;
-}, { passive: false });
-
-signatureCanvas.addEventListener('touchend', (e) => {
-    e.preventDefault();
-    state.isDrawing = false;
-    state.signatureData = signatureCanvas.toDataURL();
-    showSignatureOnDocument();
-}, { passive: false });
-
-function startDrawing(e) {
-    // Sauvegarder l'etat avant le trait pour undo
-    state.signatureHistory.push(signatureCanvas.toDataURL());
-    state.isDrawing = true;
-    const rect = signatureCanvas.getBoundingClientRect();
-    const scaleX = signatureCanvas.width / rect.width;
-    const scaleY = signatureCanvas.height / rect.height;
-    lastX = (e.clientX - rect.left) * scaleX;
-    lastY = (e.clientY - rect.top) * scaleY;
-}
-
-function draw(e) {
-    if (!state.isDrawing) return;
-    const rect = signatureCanvas.getBoundingClientRect();
-    const scaleX = signatureCanvas.width / rect.width;
-    const scaleY = signatureCanvas.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
-
-    applyToolStyle(ctx, state.signatureTool, colorInput.value, parseInt(widthInput.value));
-    ctx.beginPath();
-    ctx.moveTo(lastX, lastY);
-    ctx.lineTo(x, y);
-    ctx.stroke();
-    resetToolStyle(ctx);
-    lastX = x;
-    lastY = y;
-}
-
-function stopDrawing() {
-    if (state.isDrawing) {
+attachInkCanvas(signatureCanvas, ctx, {
+    getTool: () => state.signatureTool,
+    getColor: () => colorInput.value,
+    getWidth: () => (isMobile() ? Math.max(parseInt(widthInput.value), 2) : parseInt(widthInput.value)),
+    onStart: () => { state.signatureHistory.push(signatureCanvas.toDataURL()); state.isDrawing = true; },
+    onEnd: () => {
         state.isDrawing = false;
         state.signatureData = signatureCanvas.toDataURL();
         showSignatureOnDocument();
     }
-}
+});
 
 // Undo signature
 if (undoSignatureBtn) {
@@ -752,90 +865,18 @@ function showSignatureOnDocument() {
 // ==============================================
 // DESSIN DU PARAPHE (avec undo)
 // ==============================================
-let lastXParaphe = 0;
-let lastYParaphe = 0;
-
 if (parapheCanvas) {
-    parapheCanvas.addEventListener('mousedown', startDrawingParaphe);
-    parapheCanvas.addEventListener('mousemove', drawParaphe);
-    parapheCanvas.addEventListener('mouseup', stopDrawingParaphe);
-    parapheCanvas.addEventListener('mouseout', stopDrawingParaphe);
-
-    parapheCanvas.addEventListener('touchstart', (e) => {
-        e.preventDefault();
-        state.parapheHistory.push(parapheCanvas.toDataURL());
-        const touch = e.touches[0];
-        const rect = parapheCanvas.getBoundingClientRect();
-        const scaleX = parapheCanvas.width / rect.width;
-        const scaleY = parapheCanvas.height / rect.height;
-        lastXParaphe = (touch.clientX - rect.left) * scaleX;
-        lastYParaphe = (touch.clientY - rect.top) * scaleY;
-        state.isDrawingParaphe = true;
-    }, { passive: false });
-
-    parapheCanvas.addEventListener('touchmove', (e) => {
-        e.preventDefault();
-        if (!state.isDrawingParaphe) return;
-        const touch = e.touches[0];
-        const rect = parapheCanvas.getBoundingClientRect();
-        const scaleX = parapheCanvas.width / rect.width;
-        const scaleY = parapheCanvas.height / rect.height;
-        const x = (touch.clientX - rect.left) * scaleX;
-        const y = (touch.clientY - rect.top) * scaleY;
-
-        const w = isMobile() ? Math.max(parseInt(parapheWidthInput.value), 2) : parseInt(parapheWidthInput.value);
-        applyToolStyle(ctxParaphe, state.parapheTool, parapheColorInput.value, w);
-        ctxParaphe.beginPath();
-        ctxParaphe.moveTo(lastXParaphe, lastYParaphe);
-        ctxParaphe.lineTo(x, y);
-        ctxParaphe.stroke();
-        resetToolStyle(ctxParaphe);
-        lastXParaphe = x;
-        lastYParaphe = y;
-    }, { passive: false });
-
-    parapheCanvas.addEventListener('touchend', (e) => {
-        e.preventDefault();
-        state.isDrawingParaphe = false;
-        state.parapheData = parapheCanvas.toDataURL();
-        showParapheOnDocument();
-    }, { passive: false });
-}
-
-function startDrawingParaphe(e) {
-    state.parapheHistory.push(parapheCanvas.toDataURL());
-    state.isDrawingParaphe = true;
-    const rect = parapheCanvas.getBoundingClientRect();
-    const scaleX = parapheCanvas.width / rect.width;
-    const scaleY = parapheCanvas.height / rect.height;
-    lastXParaphe = (e.clientX - rect.left) * scaleX;
-    lastYParaphe = (e.clientY - rect.top) * scaleY;
-}
-
-function drawParaphe(e) {
-    if (!state.isDrawingParaphe) return;
-    const rect = parapheCanvas.getBoundingClientRect();
-    const scaleX = parapheCanvas.width / rect.width;
-    const scaleY = parapheCanvas.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
-
-    applyToolStyle(ctxParaphe, state.parapheTool, parapheColorInput.value, parseInt(parapheWidthInput.value));
-    ctxParaphe.beginPath();
-    ctxParaphe.moveTo(lastXParaphe, lastYParaphe);
-    ctxParaphe.lineTo(x, y);
-    ctxParaphe.stroke();
-    resetToolStyle(ctxParaphe);
-    lastXParaphe = x;
-    lastYParaphe = y;
-}
-
-function stopDrawingParaphe() {
-    if (state.isDrawingParaphe) {
-        state.isDrawingParaphe = false;
-        state.parapheData = parapheCanvas.toDataURL();
-        showParapheOnDocument();
-    }
+    attachInkCanvas(parapheCanvas, ctxParaphe, {
+        getTool: () => state.parapheTool,
+        getColor: () => parapheColorInput.value,
+        getWidth: () => (isMobile() ? Math.max(parseInt(parapheWidthInput.value), 2) : parseInt(parapheWidthInput.value)),
+        onStart: () => { state.parapheHistory.push(parapheCanvas.toDataURL()); state.isDrawingParaphe = true; },
+        onEnd: () => {
+            state.isDrawingParaphe = false;
+            state.parapheData = parapheCanvas.toDataURL();
+            showParapheOnDocument();
+        }
+    });
 }
 
 // Undo paraphe
@@ -1500,9 +1541,10 @@ downloadBtn.addEventListener('click', generateAndDownloadPDF);
 async function generateAndDownloadPDF() {
     // Documents séparés : chaque service exige son propre contenu
     if (currentView === 'editor') {
-        const hasEditorContent = document.querySelectorAll('#editor-overlay .editor-el').length > 0;
+        if (edLineEditor) commitLineEditor();
+        const hasEditorContent = document.querySelectorAll('#editor-overlay .editor-el').length > 0 || edDirty;
         if (!hasEditorContent) {
-            alert('Ajoutez au moins un élément (texte, image, forme…) avant de télécharger.');
+            alert('Modifiez le document (texte, image, forme, pages…) avant de télécharger.');
             return;
         }
     } else if (!state.signatureData && !state.parapheData) {
@@ -2233,6 +2275,8 @@ function stashDocContext(view) {
     ctx.fileType = state.uploadedFileType;
     ctx.pdfBytes = state.originalPdfBytes;
     ctx.pageTextRuns = state.pageTextRuns;
+    ctx.pageViewports = state.pageViewports;
+    ctx.renderScale = state.renderScale;
     ctx.totalPages = state.totalPages;
     ctx.signaturePage = state.signaturePage;
     ctx.fileInfo = fileInfo ? fileInfo.textContent : null;
@@ -2263,6 +2307,8 @@ function restoreDocContext(view) {
     state.uploadedFileType = ctx.fileType;
     state.originalPdfBytes = ctx.pdfBytes;
     state.pageTextRuns = ctx.pageTextRuns || {};
+    state.pageViewports = ctx.pageViewports || {};
+    state.renderScale = ctx.renderScale;
     state.totalPages = ctx.totalPages;
     state.signaturePage = ctx.signaturePage;
     documentLoaded = ctx.loaded;
@@ -2295,6 +2341,8 @@ let editorTool = 'select';           // select | text | image | rect | whiteout
 let editorColor = '#111111';
 let editorFontSize = 18;
 let editorBold = false;
+let editorItalic = false;
+let editorFont = 'Helvetica';           // Helvetica | Times | Courier
 let editorSelected = null;
 
 const edFormat = document.getElementById('editor-format');
@@ -2303,6 +2351,8 @@ const edSizeWrap = document.getElementById('ed-size-wrap');
 const edFontSizeInput = document.getElementById('ed-font-size');
 const edBoldBtn = document.getElementById('ed-bold');
 const edDeleteBtn = document.getElementById('ed-delete');
+const edItalicBtn = document.getElementById('ed-italic');
+const edFontSel = document.getElementById('ed-font-family');
 const edImageInput = document.getElementById('editor-image-input');
 
 function enableEditorMode(on) {
@@ -2315,6 +2365,8 @@ function enableEditorMode(on) {
     } else {
         syncEditorOverlayHeight();
         refreshFormatBar();
+        renderPageTools();
+        edUpdateUndoUI();
         if (editorTool === 'edit-text') showEditTextTargets();
     }
 }
@@ -2332,6 +2384,7 @@ function syncEditorOverlayHeight() {
 }
 
 function setEditorTool(tool) {
+    if (tool !== 'edit-text' && typeof closeLineEditor === 'function' && edLineEditor) commitLineEditor();
     editorTool = tool;
     document.querySelectorAll('.ed-tool').forEach(b => b.classList.toggle('active', b.dataset.edTool === tool));
     if (documentPreview) {
@@ -2340,6 +2393,7 @@ function setEditorTool(tool) {
     }
     if (tool === 'edit-text') showEditTextTargets();
     else removeEditTextTargets();
+    refreshFormatBar();
     if (tool === 'image') {
         if (edImageInput) edImageInput.click();
         // rester en 'select' après ouverture du sélecteur
@@ -2385,6 +2439,7 @@ function sanitizeWinAnsi(s) {
 function addEditorElement(type, x, y, opts) {
     opts = opts || {};
     if (!editorOverlay) return null;
+    if (!opts.noHistory) edHistoryPush();
 
     const el = document.createElement('div');
     el.className = 'editor-el editor-el-' + type;
@@ -2398,6 +2453,9 @@ function addEditorElement(type, x, y, opts) {
         el.dataset.color = editorColor === '#FFFFFF' ? '#111111' : editorColor;
         el.style.fontSize = editorFontSize + 'px';
         el.style.fontWeight = editorBold ? '700' : '400';
+        el.style.fontStyle = editorItalic ? 'italic' : 'normal';
+        el.dataset.font = editorFont;
+        el.style.fontFamily = ED_CSS_FONT[editorFont];
         const c = document.createElement('div');
         c.className = 'editor-text-content';
         c.setAttribute('contenteditable', 'true');
@@ -2446,89 +2504,209 @@ function addEditorElement(type, x, y, opts) {
     el.appendChild(resize);
     attachElementDrag(el);
     editorOverlay.appendChild(el);
+    el._fresh = true;
+    if (type === 'whiteout' && !opts.noHistory) edSmartWhiteout(el);
     selectEditor(el);
     return el;
 }
 
-// Fusionner les fragments de texte pdf.js en LIGNES (comme un traitement de texte)
-function getPageTextLines(pageNum) {
-    const runs = state.pageTextRuns[pageNum] || [];
-    const sorted = runs.slice().sort((a, b) => a.cy - b.cy || a.cx - b.cx);
-    const lines = [];
-    for (const r of sorted) {
-        const line = lines.find(L => {
-            const overlap = Math.min(L.cy + L.ch, r.cy + r.ch) - Math.max(L.cy, r.cy);
-            return overlap > 0.5 * Math.min(L.ch, r.ch);
-        });
-        if (!line) {
-            lines.push({ cx: r.cx, cy: r.cy, cw: r.cw, ch: r.ch, parts: [r] });
-        } else {
-            line.parts.push(r);
-            const x2 = Math.max(line.cx + line.cw, r.cx + r.cw);
-            const y2 = Math.max(line.cy + line.ch, r.cy + r.ch);
-            line.cx = Math.min(line.cx, r.cx);
-            line.cy = Math.min(line.cy, r.cy);
-            line.cw = x2 - line.cx;
-            line.ch = y2 - line.cy;
+// ==============================================
+// ÉDITEUR : modification du PDF lui-même (moteur pdf-edit.js)
+// Le texte existant est réécrit DANS le PDF (police d'origine, aucun cache) ;
+// après chaque validation la page est ré-affichée depuis le PDF modifié :
+// ce que l'on voit est exactement ce qui sera téléchargé.
+// ==============================================
+let edSession = null;        // { doc (pdf-lib), engine (PdfEdit), bytes }
+let edPdfjs = null;          // document pdf.js des octets courants
+let edDirty = false;         // le PDF lui-même a été modifié
+let edBusy = false;
+let edLineEditor = null;     // édition en cours d'une ligne existante
+
+let edEncryptedWarned = false;
+async function ensureEditSession() {
+    if (!state.originalPdfBytes || state.uploadedFileType !== 'pdf' || typeof PdfEdit === 'undefined') return null;
+    if (edSession && edSession.bytes === state.originalPdfBytes) return edSession;
+    let doc;
+    try {
+        doc = await PDFLib.PDFDocument.load(state.originalPdfBytes.slice(0));
+    } catch (e) {
+        // PDF protégé : seules les superpositions (texte, cache…) restent possibles
+        if (!edEncryptedWarned) {
+            edEncryptedWarned = true;
+            alert('Ce PDF est protégé : son texte ne peut pas être réécrit directement.\nUtilisez « Cache » et « Texte » pour le modifier.');
         }
+        return null;
     }
-    for (const L of lines) {
-        L.parts.sort((a, b) => a.cx - b.cx);
-        let str = '', prevEnd = null;
-        for (const p of L.parts) {
-            if (prevEnd !== null && p.cx - prevEnd > L.ch * 0.22 && !str.endsWith(' ') && !p.str.startsWith(' ')) str += ' ';
-            p.lineOffset = str.length;  // position du fragment dans la ligne
-            str += p.str;
-            prevEnd = p.cx + p.cw;
-        }
-        L.str = str;
-        // Métriques PDF de la ligne : départ du premier fragment,
-        // taille du fragment dominant (le plus grand)
-        L.pdfX = L.parts[0].pdfX;
-        let ref = L.parts[0];
-        for (const p of L.parts) if (p.pdfSize > ref.pdfSize) ref = p;
-        L.pdfBaseline = ref.pdfBaseline;
-        L.pdfSize = ref.pdfSize;
-    }
-    return lines;
+    showLoader();
+    try {
+        const engine = await PdfEdit.create(doc);
+        edSession = { doc, engine, bytes: state.originalPdfBytes };
+    } finally { hideLoader(); }
+    return edSession;
 }
 
-// Lignes déjà transformées en zone d'édition (pour ne pas recréer de cible dessus)
-const editedLineKeys = new Set();
+async function edPdfjsDoc() {
+    if (edPdfjs && edPdfjs.bytes === state.originalPdfBytes) return edPdfjs.doc;
+    if (edPdfjs) { try { edPdfjs.doc.destroy(); } catch (e) { /* ignoré */ } }
+    const doc = await pdfjsLib.getDocument({ data: new Uint8Array(state.originalPdfBytes.slice(0)) }).promise;
+    edPdfjs = { bytes: state.originalPdfBytes, doc };
+    return doc;
+}
 
-// Afficher des cibles cliquables sur CHAQUE ligne de texte du PDF.
-// L'utilisateur voit immédiatement ce qui est modifiable — clic = édition.
-function showEditTextTargets() {
+// Ré-affiche une page depuis le PDF courant (rendu hors écran : pas de
+// scintillement)
+async function rerenderPdfPage(pageNum) {
+    const cont = document.querySelector(`.pdf-page-container[data-page-number="${pageNum}"]`);
+    const canvas = cont ? cont.querySelector('.pdf-page-canvas') : null;
+    if (!canvas) return;
+    const doc = await edPdfjsDoc();
+    const page = await doc.getPage(pageNum);
+    const viewport = page.getViewport({ scale: state.renderScale || 1.5 });
+    const off = document.createElement('canvas');
+    off.width = Math.round(viewport.width); off.height = Math.round(viewport.height);
+    await page.render({ canvasContext: off.getContext('2d'), viewport }).promise;
+    canvas.width = off.width; canvas.height = off.height;
+    canvas.getContext('2d').drawImage(off, 0, 0);
+    if (!state.pageViewports) state.pageViewports = {};
+    state.pageViewports[pageNum] = { transform: viewport.transform.slice(), width: viewport.width, height: viewport.height };
+}
+
+// Ré-affiche tout le document (après une opération sur les pages)
+async function edReloadAll() {
+    const file = new File([state.originalPdfBytes.slice(0)], (state.uploadedFile && state.uploadedFile.name) || 'document.pdf', { type: 'application/pdf' });
+    const keep = state.originalPdfBytes;
+    await loadPDF(file);
+    state.originalPdfBytes = keep;
+    if (edSession) edSession.bytes = keep;
+    syncEditorOverlayHeight();
+    renderPageTools();
+}
+
+// Enregistre le document modifié puis ré-affiche les pages touchées
+async function edCommitDoc(pages) {
+    const bytes = await edSession.doc.save();
+    const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    state.originalPdfBytes = buf;
+    edSession.bytes = buf;
+    edDirty = true;
+    if (pages === 'all') await edReloadAll();
+    else for (const p of pages) await rerenderPdfPage(p);
+    if (editorMode && editorTool === 'edit-text') showEditTextTargets();
+}
+
+// Coordonnées : espace PDF de la page <-> pixels du canvas <-> document affiché
+function edPageGeom(pageNum) {
+    const cont = document.querySelector(`.pdf-page-container[data-page-number="${pageNum}"]`);
+    const canvas = cont ? cont.querySelector('.pdf-page-canvas') : null;
+    const vp = state.pageViewports && state.pageViewports[pageNum];
+    if (!canvas || !vp) return null;
+    const dp = documentPreview.getBoundingClientRect();
+    const r = canvas.getBoundingClientRect();
+    const k = r.width / canvas.width;
+    const t = vp.transform;
+    return {
+        canvas, k, t,
+        toDoc: (x, y) => [r.left - dp.left + (t[0] * x + t[2] * y + t[4]) * k, r.top - dp.top + (t[1] * x + t[3] * y + t[5]) * k],
+        // Vecteur écran (px document) -> vecteur PDF
+        vecToPdf: (dx, dy) => {
+            const a = t[0] * k, b = t[1] * k, c = t[2] * k, d = t[3] * k;
+            const det = a * d - b * c || 1;
+            return [(d * dx - c * dy) / det, (-b * dx + a * dy) / det];
+        },
+        toPdf: (dx, dy) => {
+            const cx = (dx - (r.left - dp.left)) / k - t[4], cy = (dy - (r.top - dp.top)) / k - t[5];
+            const det = t[0] * t[3] - t[1] * t[2] || 1;
+            return [(t[3] * cx - t[2] * cy) / det, (-t[1] * cx + t[0] * cy) / det];
+        }
+    };
+}
+
+function edBoxToDoc(g, box) {
+    const pts = [g.toDoc(box[0], box[1]), g.toDoc(box[2], box[1]), g.toDoc(box[2], box[3]), g.toDoc(box[0], box[3])];
+    const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+    return { left: Math.min(...xs), top: Math.min(...ys), width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
+}
+
+// Couleur de fond autour d'une zone (médiane de l'anneau extérieur) : sert au
+// cache « couleur du fond » et à l'éditeur de ligne
+function sampleBgColor(canvas, x, y, w, h) {
+    try {
+        const pad = 3;
+        const x0 = Math.max(0, Math.floor(x - pad)), y0 = Math.max(0, Math.floor(y - pad));
+        const x1 = Math.min(canvas.width, Math.ceil(x + w + pad)), y1 = Math.min(canvas.height, Math.ceil(y + h + pad));
+        if (x1 - x0 < 2 || y1 - y0 < 2) return '#ffffff';
+        const d = canvas.getContext('2d').getImageData(x0, y0, x1 - x0, y1 - y0).data;
+        const W = x1 - x0, H = y1 - y0;
+        const rs = [], gs = [], bs = [];
+        for (let yy = 0; yy < H; yy++) {
+            for (let xx = 0; xx < W; xx++) {
+                if (xx >= pad && xx < W - pad && yy >= pad && yy < H - pad) continue;   // anneau seulement
+                const i = (yy * W + xx) * 4;
+                rs.push(d[i]); gs.push(d[i + 1]); bs.push(d[i + 2]);
+            }
+        }
+        const med = a => { a.sort((p, q) => p - q); return a[a.length >> 1] || 255; };
+        const hex = v => v.toString(16).padStart(2, '0');
+        return '#' + hex(med(rs)) + hex(med(gs)) + hex(med(bs));
+    } catch (e) { return '#ffffff'; }
+}
+
+// Couleur d'origine d'une ligne (opérateur de remplissage PDF) en CSS
+function pdfFillToCss(fill) {
+    if (!fill || !fill.args) return '#111111';
+    const v = fill.args.filter(a => a !== '' && a[0] !== '/').map(Number);
+    const c = (x) => Math.round(Math.max(0, Math.min(1, x)) * 255);
+    if ((fill.op === 'g' || ((fill.op === 'sc' || fill.op === 'scn') && v.length === 1))) return `rgb(${c(v[0])},${c(v[0])},${c(v[0])})`;
+    if (fill.op === 'rg' || ((fill.op === 'sc' || fill.op === 'scn') && v.length === 3)) return `rgb(${c(v[0])},${c(v[1])},${c(v[2])})`;
+    if (fill.op === 'k' || v.length === 4) {
+        const [C, M, Y, K] = v;
+        return `rgb(${c((1 - C) * (1 - K))},${c((1 - M) * (1 - K))},${c((1 - Y) * (1 - K))})`;
+    }
+    return '#111111';
+}
+
+const ED_CSS_FONT = {
+    Helvetica: "Helvetica, Arial, 'Liberation Sans', sans-serif",
+    Times: "'Times New Roman', Times, 'Liberation Serif', serif",
+    Courier: "'Courier New', Courier, 'Liberation Mono', monospace"
+};
+function edCssFamily(stdName) {
+    const fam = /^Times/.test(stdName || '') ? 'Times' : /^Courier/.test(stdName || '') ? 'Courier' : 'Helvetica';
+    return ED_CSS_FONT[fam];
+}
+
+// ---------- Cibles « Modifier texte » ----------
+// Chaque ligne de texte du PDF devient une cible : clic = réécrire, glisser =
+// déplacer la ligne (le texte reste celui du PDF, à la nouvelle place)
+async function showEditTextTargets() {
     removeEditTextTargets();
-    if (!editorOverlay) return;
+    if (!editorOverlay || !documentLoaded) return;
     const pagesContainer = document.getElementById('pdf-pages-container');
     if (!pagesContainer) return;
-    const dpRect = documentPreview.getBoundingClientRect();
+    let sess = null;
+    try { sess = await ensureEditSession(); } catch (e) { console.warn('Session d\'édition :', e); }
+    if (!sess) return;
+    if (editorTool !== 'edit-text') return;
     let total = 0;
     pagesContainer.querySelectorAll('.pdf-page-container').forEach(cont => {
         const pageNum = parseInt(cont.dataset.pageNumber);
-        const canvas = cont.querySelector('.pdf-page-canvas');
-        if (!canvas) return;
-        const rect = canvas.getBoundingClientRect();
-        const scale = rect.width / canvas.width;
-        for (const line of getPageTextLines(pageNum)) {
+        const g = edPageGeom(pageNum);
+        if (!g) return;
+        let lines = [];
+        try { lines = sess.engine.lines(pageNum - 1); } catch (e) { lines = []; }
+        for (const line of lines) {
+            if (!line.text.trim()) continue;
             total++;
-            const key = pageNum + ':' + Math.round(line.cy) + ':' + Math.round(line.cx);
-            if (editedLineKeys.has(key)) continue;
+            const r = edBoxToDoc(g, line.box);
+            if (r.width < 2 || r.height < 2) continue;
             const t = document.createElement('div');
-            t.className = 'edit-text-target';
-            t.style.left = ((rect.left - dpRect.left) + line.cx * scale - 3) + 'px';
-            t.style.top = ((rect.top - dpRect.top) + line.cy * scale - 2) + 'px';
-            t.style.width = (line.cw * scale + 6) + 'px';
-            t.style.height = (line.ch * scale + 4) + 'px';
-            t.title = 'Cliquer pour modifier ce texte';
-            t.addEventListener('pointerdown', (e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                editedLineKeys.add(key);
-                t.remove();
-                createExistingTextEdit(line, pageNum, canvas, key, { x: e.clientX, y: e.clientY });
-            });
+            t.className = 'edit-text-target' + (line.editable ? '' : ' ed-target-fallback');
+            t.style.left = (r.left - 2) + 'px';
+            t.style.top = (r.top - 1) + 'px';
+            t.style.width = (r.width + 4) + 'px';
+            t.style.height = (r.height + 2) + 'px';
+            t.title = line.editable ? 'Cliquer pour modifier · glisser pour déplacer' : 'Texte à police spéciale : réécriture par superposition';
+            attachTargetPointer(t, pageNum, line, r);
             editorOverlay.appendChild(t);
         }
     });
@@ -2541,85 +2719,519 @@ function removeEditTextTargets() {
     if (editorOverlay) editorOverlay.querySelectorAll('.edit-text-target').forEach(t => t.remove());
 }
 
-// Couleur du texte d'origine : moyenne des pixels sombres dans la zone
-function sampleTextColor(canvas, line) {
-    try {
-        const x = Math.max(0, Math.round(line.cx)), y = Math.max(0, Math.round(line.cy));
-        const w = Math.min(canvas.width - x, Math.round(line.cw)), h = Math.min(canvas.height - y, Math.round(line.ch));
-        if (w < 1 || h < 1) return '#111111';
-        const d = canvas.getContext('2d').getImageData(x, y, w, h).data;
-        let r = 0, g = 0, b = 0, count = 0;
-        for (let i = 0; i < d.length; i += 4) {
-            const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-            if (lum < 130) { r += d[i]; g += d[i + 1]; b += d[i + 2]; count++; }
-        }
-        if (!count) return '#111111';
-        const hex = v => Math.round(v / count).toString(16).padStart(2, '0');
-        return '#' + hex(r) + hex(g) + hex(b);
-    } catch (e) { return '#111111'; }
+function attachTargetPointer(t, pageNum, line, r) {
+    t.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        if (edBusy) return;
+        const sx = e.clientX, sy = e.clientY;
+        let ghost = null;
+        const move = (ev) => {
+            const dx = ev.clientX - sx, dy = ev.clientY - sy;
+            if (!ghost && Math.hypot(dx, dy) > 6 && line.editable) {
+                // Aperçu de la ligne qui suit le doigt (copie des pixels)
+                ghost = document.createElement('canvas');
+                ghost.className = 'ed-line-ghost';
+                const g = edPageGeom(pageNum);
+                const sc = 1 / g.k;
+                ghost.width = Math.max(1, Math.round(r.width * sc)); ghost.height = Math.max(1, Math.round(r.height * sc));
+                const cr = g.canvas.getBoundingClientRect(), dp = documentPreview.getBoundingClientRect();
+                ghost.getContext('2d').drawImage(g.canvas, (r.left - (cr.left - dp.left)) * sc, (r.top - (cr.top - dp.top)) * sc,
+                    ghost.width, ghost.height, 0, 0, ghost.width, ghost.height);
+                ghost.style.left = r.left + 'px'; ghost.style.top = r.top + 'px';
+                ghost.style.width = r.width + 'px'; ghost.style.height = r.height + 'px';
+                editorOverlay.appendChild(ghost);
+                t.classList.add('ed-target-moving');
+            }
+            if (ghost) ghost.style.transform = `translate(${dx}px, ${dy}px)`;
+        };
+        const up = async (ev) => {
+            window.removeEventListener('pointermove', move);
+            window.removeEventListener('pointerup', up);
+            window.removeEventListener('pointercancel', up);
+            const dx = ev.clientX - sx, dy = ev.clientY - sy;
+            if (ghost) {
+                ghost.remove();
+                t.classList.remove('ed-target-moving');
+                const g = edPageGeom(pageNum);
+                const [pdx, pdy] = g.vecToPdf(dx, dy);
+                await edApplyLine(pageNum, line, line.text, { dx: pdx, dy: pdy });
+                return;
+            }
+            openLineEditor(pageNum, line, r, { x: ev.clientX, y: ev.clientY });
+        };
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+        window.addEventListener('pointercancel', up);
+    });
 }
 
-// Créer la zone éditable par-dessus une ligne existante
-// (l'original est couvert à l'écran et masqué dans le PDF exporté)
-function createExistingTextEdit(line, pageNum, canvas, lineKey, caretPoint) {
-    const dpRect = documentPreview.getBoundingClientRect();
-    const rect = canvas.getBoundingClientRect();
-    const scale = rect.width / canvas.width;
-    const left = (rect.left - dpRect.left) + line.cx * scale;
-    const top = (rect.top - dpRect.top) + line.cy * scale;
-    const fontPx = Math.max(6, line.ch * scale * 0.92);
-    const color = sampleTextColor(canvas, line);
+// ---------- Édition en place d'une ligne existante ----------
+function openLineEditor(pageNum, line, r, caretPoint) {
+    if (edLineEditor) commitLineEditor();
+    const g = edPageGeom(pageNum);
+    if (!g) return;
+    const rotated = Math.abs(line.angle) > 2;
+    const fontPx = Math.max(7, line.size * (state.renderScale || 1.5) * g.k);
+    const cr = g.canvas.getBoundingClientRect(), dp = documentPreview.getBoundingClientRect();
+    const bg = sampleBgColor(g.canvas, (r.left - (cr.left - dp.left)) / g.k, (r.top - (cr.top - dp.top)) / g.k, r.width / g.k, r.height / g.k);
+    const box = document.createElement('div');
+    box.className = 'ed-line-editor' + (rotated ? ' ed-line-pop' : '');
+    const c = document.createElement('div');
+    c.className = 'ed-line-content';
+    c.setAttribute('contenteditable', 'true');
+    c.setAttribute('spellcheck', 'false');
+    c.textContent = line.text;
+    c.style.fontSize = fontPx + 'px';
+    c.style.fontFamily = edCssFamily(line.fallback);
+    c.style.fontWeight = line.bold ? '700' : '400';
+    c.style.fontStyle = line.italic ? 'italic' : 'normal';
+    c.style.color = pdfFillToCss(line.color);
+    if (!rotated) {
+        box.style.left = (r.left - 1) + 'px';
+        box.style.top = (r.top - 1) + 'px';
+        box.style.minWidth = (r.width + 2) + 'px';
+        c.style.minHeight = r.height + 'px';
+        c.style.lineHeight = Math.max(r.height, fontPx * 1.1) + 'px';
+        c.style.background = bg;
+    } else {
+        box.style.left = Math.max(4, r.left - 40) + 'px';
+        box.style.top = Math.max(4, r.top - 44) + 'px';
+        c.style.fontSize = Math.max(14, Math.min(22, fontPx)) + 'px';
+    }
+    // Barre d'actions : valider / supprimer la ligne / annuler
+    const bar = document.createElement('div');
+    bar.className = 'ed-line-bar';
+    const mk = (cls, title, svg, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = cls; b.title = title; b.innerHTML = svg;
+        b.addEventListener('pointerdown', ev => { ev.preventDefault(); ev.stopPropagation(); });
+        b.addEventListener('click', ev => { ev.stopPropagation(); fn(); });
+        bar.appendChild(b);
+    };
+    mk('ed-lb-ok', 'Valider (Entrée)', '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>', () => commitLineEditor());
+    mk('ed-lb-del', 'Supprimer cette ligne', '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>', () => { c.textContent = ''; commitLineEditor(); });
+    mk('ed-lb-cancel', 'Annuler (Échap)', '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>', () => closeLineEditor());
+    box.appendChild(bar);
+    box.appendChild(c);
+    editorOverlay.appendChild(box);
+    edLineEditor = { box, c, pageNum, line, opts: {}, baseFontPx: fontPx };
+    refreshFormatBar();
+    // Curseur au point cliqué
+    setTimeout(() => {
+        c.focus();
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        let placed = false;
+        try {
+            let rg = null;
+            if (caretPoint && document.caretRangeFromPoint) rg = document.caretRangeFromPoint(caretPoint.x, caretPoint.y);
+            else if (caretPoint && document.caretPositionFromPoint) {
+                const pos = document.caretPositionFromPoint(caretPoint.x, caretPoint.y);
+                if (pos) { rg = document.createRange(); rg.setStart(pos.offsetNode, pos.offset); }
+            }
+            if (rg && c.contains(rg.startContainer)) { rg.collapse(true); sel.addRange(rg); placed = true; }
+        } catch (e) { /* repli */ }
+        if (!placed) { const rg = document.createRange(); rg.selectNodeContents(c); rg.collapse(false); sel.addRange(rg); }
+    }, 0);
+    c.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); commitLineEditor(); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); closeLineEditor(); }
+    });
+    c.addEventListener('blur', () => {
+        // Laisser passer un clic sur la barre de format / d'actions
+        setTimeout(() => {
+            if (edLineEditor && edLineEditor.c === c && document.activeElement !== c &&
+                !(document.activeElement && document.activeElement.closest && document.activeElement.closest('#editor-format'))) {
+                commitLineEditor();
+            }
+        }, 150);
+    });
+}
 
-    const el = addEditorElement('text', 0, 0, { text: line.str });
-    el.classList.add('editor-el-existing');
-    el.dataset.existing = '1';
-    el._lineMeta = line;   // fragments + offsets pour l'export différentiel
-    el.dataset.lineKey = lineKey || '';
-    el.dataset.origPage = pageNum;
-    el.dataset.origFracX = line.cx / canvas.width;
-    el.dataset.origFracY = line.cy / canvas.height;
-    el.dataset.origFracW = line.cw / canvas.width;
-    el.dataset.origFracH = line.ch / canvas.height;
-    // Métriques PDF exactes : le texte réécrit reprend la position de baseline
-    // et la taille de police d'origine (au delta de déplacement près)
-    el.dataset.pdfX = line.pdfX;
-    el.dataset.pdfBaseline = line.pdfBaseline;
-    el.dataset.pdfSize = line.pdfSize;
-    el.dataset.initLeft = left;
-    el.dataset.initTop = top;
-    el.dataset.initFontPx = fontPx;
-    el.dataset.dispScale = scale;
-    el.dataset.lineCx = line.cx;
-    el.dataset.lineCw = line.cw;
-    el.style.left = left + 'px';
-    el.style.top = top + 'px';
-    // Mise en page intangible : pas de retour à la ligne (le texte s'étend
-    // horizontalement comme dans le PDF), boîte auto-dimensionnée
-    el.style.width = 'auto';
-    el.style.minWidth = Math.max(24, line.cw * scale) + 'px';
-    el.style.whiteSpace = 'pre';
-    el.style.padding = '0';
-    el.style.fontSize = fontPx + 'px';
-    el.style.color = color;
-    el.dataset.color = color;
-    el.style.fontWeight = '400';
-    el.style.lineHeight = '1.15';
-    const contentEl = el.querySelector('.editor-text-content');
-    if (contentEl) contentEl.style.whiteSpace = 'pre';
-    // Couvrir le texte d'origine (fond page supposé uni/blanc — best-effort)
-    el.style.background = '#ffffff';
-    startEditingText(el, caretPoint);
+function closeLineEditor() {
+    if (!edLineEditor) return;
+    edLineEditor.box.remove();
+    edLineEditor = null;
     refreshFormatBar();
 }
 
-function removeEditorEl(el) {
-    if (!el) return;
-    if (editorSelected === el) editorSelected = null;
-    // Ligne existante rendue de nouveau éditable si sa zone est supprimée
-    if (el.dataset.lineKey) {
-        editedLineKeys.delete(el.dataset.lineKey);
-        if (editorTool === 'edit-text') showEditTextTargets();
+function commitLineEditor() {
+    if (!edLineEditor) return;
+    const { c, pageNum, line, opts } = edLineEditor;
+    const text = (c.innerText || '').replace(/\u00A0/g, ' ').replace(/\r/g, '').replace(/\n+$/, '');
+    closeLineEditor();
+    const changedStyle = opts.color || (opts.sizeScale && Math.abs(opts.sizeScale - 1) > 0.001);
+    if (text === line.text && !changedStyle) return;
+    edApplyLine(pageNum, line, text, opts);
+}
+
+// Applique une modification de ligne au PDF (ou, pour une police non gérée,
+// une réécriture par superposition)
+async function edApplyLine(pageNum, line, text, opts) {
+    if (edBusy) return;
+    edBusy = true;
+    showLoader();
+    try {
+        const sess = await ensureEditSession();
+        if (!sess) return;
+        if (!line.editable) {
+            edOverlayReplace(pageNum, line, text);
+            return;
+        }
+        edHistoryPush();
+        if (!text.trim()) sess.engine.deleteLine(pageNum - 1, line.id);
+        else sess.engine.editLine(pageNum - 1, line.id, text, opts || {});
+        await edCommitDoc([pageNum]);
+    } catch (err) {
+        console.error('Modification du texte :', err);
+        alert('Modification impossible : ' + err.message);
+    } finally {
+        edBusy = false;
+        hideLoader();
     }
+}
+
+// Repli (polices dessinées, CJK…) : cache couleur du fond + texte ajouté
+function edOverlayReplace(pageNum, line, text) {
+    const g = edPageGeom(pageNum);
+    if (!g) return;
+    const r = edBoxToDoc(g, line.box);
+    edHistoryPush();
+    const cover = addEditorElement('whiteout', r.left + r.width / 2, r.top + r.height / 2, { w: r.width + 4, h: r.height + 2, noHistory: true });
+    edSmartWhiteout(cover);
+    if (text.trim()) {
+        const fontPx = Math.max(7, line.size * (state.renderScale || 1.5) * g.k * 0.95);
+        const el = addEditorElement('text', 0, 0, { text, noHistory: true });
+        el.style.left = r.left + 'px';
+        el.style.top = (r.top - fontPx * 0.12) + 'px';
+        el.style.width = 'auto';
+        el.style.whiteSpace = 'pre';
+        el.style.padding = '0';
+        el.style.fontSize = fontPx + 'px';
+        el.style.color = pdfFillToCss(line.color);
+        el.dataset.color = el.style.color;
+        el.dataset.font = /^Times/.test(line.fallback) ? 'Times' : /^Courier/.test(line.fallback) ? 'Courier' : 'Helvetica';
+        el.style.fontFamily = ED_CSS_FONT[el.dataset.font];
+        if (line.bold) el.style.fontWeight = '700';
+    }
+    deselectEditor();
+}
+
+// Cache : prend la couleur du fond sous lui (invisible sur fond coloré)
+function edSmartWhiteout(el) {
+    if (!el || el.dataset.type !== 'whiteout') return;
+    const cr = el.getBoundingClientRect();
+    const cont = Array.from(document.querySelectorAll('.pdf-page-container')).find(cn => {
+        const pr = cn.getBoundingClientRect();
+        return cr.top + cr.height / 2 >= pr.top && cr.top + cr.height / 2 <= pr.bottom;
+    });
+    const canvas = cont ? cont.querySelector('.pdf-page-canvas') : documentPreview.querySelector('canvas');
+    if (!canvas || !canvas.getContext) return;
+    const r = canvas.getBoundingClientRect();
+    const k = canvas.width / r.width;
+    const col = sampleBgColor(canvas, (cr.left - r.left) * k, (cr.top - r.top) * k, cr.width * k, cr.height * k);
+    el.dataset.color = col;
+    el.style.background = col;
+}
+
+// ---------- Gomme à texte : glisser un rectangle ----------
+function edStartErase(e) {
+    const dp = documentPreview.getBoundingClientRect();
+    const x0 = e.clientX - dp.left, y0 = e.clientY - dp.top;
+    const sel = document.createElement('div');
+    sel.className = 'ed-erase-rect';
+    sel.style.left = x0 + 'px'; sel.style.top = y0 + 'px';
+    editorOverlay.appendChild(sel);
+    const move = (ev) => {
+        const x = ev.clientX - dp.left, y = ev.clientY - dp.top;
+        sel.style.left = Math.min(x0, x) + 'px'; sel.style.top = Math.min(y0, y) + 'px';
+        sel.style.width = Math.abs(x - x0) + 'px'; sel.style.height = Math.abs(y - y0) + 'px';
+    };
+    const up = async (ev) => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        const x = ev.clientX - dp.left, y = ev.clientY - dp.top;
+        sel.remove();
+        const L = Math.min(x0, x), T = Math.min(y0, y), W = Math.abs(x - x0), H = Math.abs(y - y0);
+        if (W < 4 || H < 4) return;
+        await edEraseArea(L, T, W, H);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+}
+
+async function edEraseArea(L, T, W, H) {
+    if (edBusy) return;
+    // Page sous le centre de la zone
+    const dp = documentPreview.getBoundingClientRect();
+    const cy = dp.top + T + H / 2;
+    const cont = Array.from(document.querySelectorAll('.pdf-page-container')).find(cn => {
+        const pr = cn.getBoundingClientRect();
+        return cy >= pr.top && cy <= pr.bottom;
+    });
+    let erased = 0;
+    if (cont && state.uploadedFileType === 'pdf') {
+        const pageNum = parseInt(cont.dataset.pageNumber);
+        edBusy = true;
+        showLoader();
+        try {
+            const sess = await ensureEditSession();
+            const g = edPageGeom(pageNum);
+            if (sess && g) {
+                const a = g.toPdf(L, T), b = g.toPdf(L + W, T + H);
+                const rect = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+                edHistoryPush();
+                erased = sess.engine.eraseRect(pageNum - 1, rect);
+                if (erased) await edCommitDoc([pageNum]);
+                else edHistory.undo.pop();
+            }
+        } catch (err) {
+            console.warn('Gomme à texte :', err);
+        } finally {
+            edBusy = false;
+            hideLoader();
+        }
+    }
+    // Rien à retirer dans le PDF (image, forme, scan) : cache couleur du fond
+    if (!erased) {
+        const el = addEditorElement('whiteout', L + W / 2, T + H / 2, { w: W, h: H });
+        edSmartWhiteout(el);
+        deselectEditor();
+    }
+}
+
+// ---------- Annuler / Rétablir ----------
+const edHistory = { undo: [], redo: [] };
+
+function serializeOverlay() {
+    if (!editorOverlay) return [];
+    return Array.from(editorOverlay.querySelectorAll('.editor-el')).map(el => {
+        const content = el.querySelector('.editor-text-content');
+        const img = el.querySelector('img');
+        return {
+            type: el.dataset.type,
+            css: el.style.cssText,
+            data: Object.assign({}, el.dataset),
+            text: content ? content.innerText : null,
+            src: img ? img.src : null
+        };
+    });
+}
+
+function restoreOverlay(list) {
+    if (!editorOverlay) return;
+    editorOverlay.querySelectorAll('.editor-el').forEach(e => e.remove());
+    editorSelected = null;
+    for (const it of list) {
+        const el = addEditorElement(it.type, 0, 0, { text: it.text, src: it.src, aspect: parseFloat(it.data.aspect) || undefined, noHistory: true });
+        if (!el) continue;
+        el.style.cssText = it.css;
+        Object.keys(it.data).forEach(k => { el.dataset[k] = it.data[k]; });
+        el.classList.remove('selected', 'editing');
+    }
+    deselectEditor();
+}
+
+function edSnapshot() { return { bytes: state.originalPdfBytes, overlay: serializeOverlay(), dirty: edDirty }; }
+
+function edHistoryPush() {
+    edHistory.undo.push(edSnapshot());
+    if (edHistory.undo.length > 40) edHistory.undo.shift();
+    edHistory.redo = [];
+    edUpdateUndoUI();
+}
+
+function edHistoryReset() {
+    edHistory.undo = []; edHistory.redo = [];
+    edDirty = false;
+    edUpdateUndoUI();
+}
+
+async function edRestore(snap) {
+    const bytesChanged = snap.bytes !== state.originalPdfBytes;
+    if (bytesChanged) {
+        state.originalPdfBytes = snap.bytes;
+        edSession = null;
+        await edReloadAll();
+    }
+    restoreOverlay(snap.overlay);
+    edDirty = snap.dirty;
+    if (editorMode && editorTool === 'edit-text') showEditTextTargets();
+}
+
+async function edUndo() {
+    if (!edHistory.undo.length || edBusy) return;
+    closeLineEditor();
+    edBusy = true;
+    try {
+        edHistory.redo.push(edSnapshot());
+        await edRestore(edHistory.undo.pop());
+    } finally { edBusy = false; edUpdateUndoUI(); }
+}
+
+async function edRedo() {
+    if (!edHistory.redo.length || edBusy) return;
+    closeLineEditor();
+    edBusy = true;
+    try {
+        edHistory.undo.push(edSnapshot());
+        await edRestore(edHistory.redo.pop());
+    } finally { edBusy = false; edUpdateUndoUI(); }
+}
+
+function edUpdateUndoUI() {
+    const u = document.getElementById('ed-undo'), r = document.getElementById('ed-redo');
+    if (u) u.disabled = !edHistory.undo.length;
+    if (r) r.disabled = !edHistory.redo.length;
+}
+
+// ---------- Pages : pivoter, déplacer, supprimer, insérer, ajouter ----------
+function renderPageTools() {
+    document.querySelectorAll('.pdf-page-container').forEach(cont => {
+        if (cont.querySelector('.ed-page-tools')) return;
+        const pageNum = parseInt(cont.dataset.pageNumber);
+        const bar = document.createElement('div');
+        bar.className = 'ed-page-tools';
+        const tools = [
+            ['rotate', 'Pivoter la page', '<path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/>'],
+            ['up', 'Monter la page', '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>'],
+            ['down', 'Descendre la page', '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>'],
+            ['insert', 'Insérer une page blanche après', '<path d="M12 5v14M5 12h14"/>'],
+            ['delete', 'Supprimer la page', '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>']
+        ];
+        tools.forEach(([kind, title, path]) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'ed-page-btn' + (kind === 'delete' ? ' ed-page-del' : '');
+            b.title = title;
+            b.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
+            b.addEventListener('pointerdown', e => e.stopPropagation());
+            b.addEventListener('click', (e) => { e.stopPropagation(); edPageOp(kind, pageNum); });
+            bar.appendChild(b);
+        });
+        cont.appendChild(bar);
+    });
+}
+
+// Position des éléments ajoutés, par page (pour les replacer après l'opération)
+function captureOverlayPositions() {
+    const conts = Array.from(document.querySelectorAll('.pdf-page-container'));
+    return Array.from(editorOverlay ? editorOverlay.querySelectorAll('.editor-el') : []).map(el => {
+        const er = el.getBoundingClientRect();
+        const cy = er.top + er.height / 2;
+        const cont = conts.find(c => { const r = c.getBoundingClientRect(); return cy >= r.top && cy <= r.bottom; }) || conts[0];
+        const cr = cont.querySelector('.pdf-page-canvas').getBoundingClientRect();
+        return { el, page: parseInt(cont.dataset.pageNumber) - 1, fx: (er.left - cr.left) / cr.width, fy: (er.top - cr.top) / cr.height };
+    });
+}
+
+function restoreOverlayPositions(list, map) {
+    const dp = documentPreview.getBoundingClientRect();
+    list.forEach(({ el, page, fx, fy }) => {
+        const np = map(page);
+        if (np < 0) { el.remove(); return; }
+        const cont = document.querySelector(`.pdf-page-container[data-page-number="${np + 1}"]`);
+        if (!cont) { el.remove(); return; }
+        const cr = cont.querySelector('.pdf-page-canvas').getBoundingClientRect();
+        el.style.left = (cr.left - dp.left + fx * cr.width) + 'px';
+        el.style.top = (cr.top - dp.top + fy * cr.height) + 'px';
+    });
+}
+
+async function edPageOp(kind, pageNum) {
+    if (edBusy) return;
+    const sess = await ensureEditSession();
+    if (!sess) return;
+    const doc = sess.doc;
+    const n = doc.getPageCount();
+    const i = pageNum - 1;
+    if (kind === 'delete' && n <= 1) { alert('Le document doit garder au moins une page.'); return; }
+    if ((kind === 'up' && i === 0) || (kind === 'down' && i === n - 1)) return;
+    if (kind === 'delete' && !confirm(`Supprimer la page ${pageNum} ?`)) return;
+    edBusy = true;
+    showLoader();
+    try {
+        closeLineEditor();
+        edHistoryPush();
+        const positions = captureOverlayPositions();
+        let map = p => p;
+        if (kind === 'rotate') {
+            const pg = doc.getPage(i);
+            pg.setRotation(PDFLib.degrees(((pg.getRotation().angle || 0) + 90) % 360));
+        } else if (kind === 'delete') {
+            doc.removePage(i);
+            map = p => (p === i ? -1 : p > i ? p - 1 : p);
+        } else if (kind === 'up' || kind === 'down') {
+            const j = kind === 'up' ? i - 1 : i + 1;
+            const pg = doc.getPage(i);
+            doc.removePage(i);
+            doc.insertPage(j, pg);
+            map = p => (p === i ? j : p === j ? i : p);
+        } else if (kind === 'insert') {
+            const { width, height } = doc.getPage(i).getSize();
+            doc.insertPage(i + 1, [width, height]);
+            map = p => (p > i ? p + 1 : p);
+        }
+        sess.engine = await PdfEdit.create(doc);
+        await edCommitDoc('all');
+        restoreOverlayPositions(positions, map);
+    } catch (err) {
+        console.error('Opération sur la page :', err);
+        alert('Opération impossible : ' + err.message);
+    } finally {
+        edBusy = false;
+        hideLoader();
+    }
+}
+
+// Ajouter des pages : PDF (toutes ses pages) ou images (une page chacune)
+async function edAddPages(files) {
+    if (!files || !files.length || edBusy) return;
+    const sess = await ensureEditSession();
+    if (!sess) return;
+    edBusy = true;
+    showLoader();
+    try {
+        edHistoryPush();
+        const positions = captureOverlayPositions();
+        const doc = sess.doc;
+        for (const f of files) {
+            const bytes = await f.arrayBuffer();
+            if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
+                const other = await PDFLib.PDFDocument.load(bytes, { ignoreEncryption: true });
+                const copied = await doc.copyPages(other, other.getPageIndices());
+                copied.forEach(p => doc.addPage(p));
+            } else if (f.type.startsWith('image/')) {
+                // Image ramenée en PNG/JPEG puis posée sur une page A4
+                const bmp = await createImageBitmap(f, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(f));
+                const cv = document.createElement('canvas');
+                cv.width = bmp.width; cv.height = bmp.height;
+                cv.getContext('2d').drawImage(bmp, 0, 0);
+                const jpg = await fetch(cv.toDataURL('image/jpeg', 0.92)).then(r => r.arrayBuffer());
+                const img = await doc.embedJpg(jpg);
+                const W = 595.28, H = 841.89;
+                const s = Math.min(W / img.width, H / img.height);
+                const page = doc.addPage([W, H]);
+                page.drawImage(img, { x: (W - img.width * s) / 2, y: (H - img.height * s) / 2, width: img.width * s, height: img.height * s });
+            }
+        }
+        sess.engine = await PdfEdit.create(doc);
+        await edCommitDoc('all');
+        restoreOverlayPositions(positions, p => p);
+    } catch (err) {
+        console.error('Ajout de pages :', err);
+        alert('Ajout impossible : ' + err.message);
+    } finally {
+        edBusy = false;
+        hideLoader();
+    }
+}
+
+function removeEditorEl(el, noHistory) {
+    if (!el) return;
+    if (!noHistory) edHistoryPush();
+    if (editorSelected === el) editorSelected = null;
     el.remove();
     refreshFormatBar();
 }
@@ -2647,6 +3259,29 @@ function refreshFormatBar() {
 
     const el = editorSelected;
     const t = el ? el.dataset.type : null;
+    // Ligne existante en cours d'édition : couleur et taille seulement
+    if (edLineEditor) {
+        if (edColorsWrap) edColorsWrap.style.display = 'flex';
+        if (edSizeWrap) edSizeWrap.style.display = 'flex';
+        if (edBoldBtn) edBoldBtn.style.display = 'none';
+        if (edItalicBtn) edItalicBtn.style.display = 'none';
+        if (edFontSel) edFontSel.style.display = 'none';
+        if (edDeleteBtn) edDeleteBtn.style.display = 'none';
+        if (edFontSizeInput) {
+            // Curseur relatif à la taille d'origine de la ligne (×0,5 à ×3)
+            const base = edLineEditor.baseFontPx;
+            edFontSizeInput.min = (base * 0.5).toFixed(2);
+            edFontSizeInput.max = (base * 3).toFixed(2);
+            edFontSizeInput.step = '0.01';
+            edFontSizeInput.value = parseFloat(edLineEditor.c.style.fontSize) || base;
+        }
+        return;
+    }
+    if (edFontSizeInput && edFontSizeInput.step !== '1') {
+        edFontSizeInput.min = '10'; edFontSizeInput.max = '72'; edFontSizeInput.step = '1';
+    }
+    // Modifier texte / gomme / cache sans sélection : rien à régler
+    if (!el && editorTool !== 'text' && editorTool !== 'rect') { edFormat.style.display = 'none'; return; }
     // Couleur / taille / gras : pertinents pour texte & formes (et comme réglages par défaut)
     const showColor = !el || t === 'text' || t === 'rect';
     const showSize  = !el || t === 'text';
@@ -2654,14 +3289,20 @@ function refreshFormatBar() {
     if (edColorsWrap) edColorsWrap.style.display = showColor ? 'flex' : 'none';
     if (edSizeWrap)   edSizeWrap.style.display   = showSize ? 'flex' : 'none';
     if (edBoldBtn)    edBoldBtn.style.display     = showBold ? 'inline-flex' : 'none';
+    if (edItalicBtn)  edItalicBtn.style.display   = showBold ? 'inline-flex' : 'none';
+    if (edFontSel)    edFontSel.style.display     = showBold ? 'inline-block' : 'none';
     if (edDeleteBtn)  edDeleteBtn.style.display   = el ? 'inline-flex' : 'none';
 
     if (el && t === 'text') {
         if (edFontSizeInput) edFontSizeInput.value = parseInt(el.style.fontSize) || editorFontSize;
         if (edBoldBtn) edBoldBtn.classList.toggle('active', el.style.fontWeight === '700');
+        if (edItalicBtn) edItalicBtn.classList.toggle('active', el.style.fontStyle === 'italic');
+        if (edFontSel) edFontSel.value = el.dataset.font || 'Helvetica';
     } else {
         if (edFontSizeInput) edFontSizeInput.value = editorFontSize;
         if (edBoldBtn) edBoldBtn.classList.toggle('active', editorBold);
+        if (edItalicBtn) edItalicBtn.classList.toggle('active', editorItalic);
+        if (edFontSel) edFontSel.value = editorFont;
     }
     const cur = (el ? (el.dataset.color || '#111111') : editorColor).toLowerCase();
     document.querySelectorAll('.ed-color-swatch').forEach(s =>
@@ -2679,8 +3320,10 @@ function attachElementDrag(el) {
         const startX = e.clientX, startY = e.clientY;
         const origL = parseFloat(el.style.left) || 0;
         const origT = parseFloat(el.style.top) || 0;
+        let movedOnce = false;
         function move(ev) {
             const dx = ev.clientX - startX, dy = ev.clientY - startY;
+            if (!movedOnce && Math.hypot(dx, dy) > 2) { movedOnce = true; edHistoryPush(); }
             const maxL = (editorOverlay.clientWidth || 9999) - el.offsetWidth;
             const maxT = (editorOverlay.clientHeight || 99999) - el.offsetHeight;
             el.style.left = Math.max(0, Math.min(origL + dx, maxL)) + 'px';
@@ -2689,6 +3332,7 @@ function attachElementDrag(el) {
         function up() {
             window.removeEventListener('pointermove', move);
             window.removeEventListener('pointerup', up);
+            if (movedOnce) edSmartWhiteout(el);
         }
         window.addEventListener('pointermove', move);
         window.addEventListener('pointerup', up);
@@ -2704,6 +3348,7 @@ function attachResize(handle, el) {
         e.preventDefault();
         e.stopPropagation();
         selectEditor(el);
+        edHistoryPush();
         const startX = e.clientX, startY = e.clientY;
         const startW = el.offsetWidth, startH = el.offsetHeight;
         const type = el.dataset.type;
@@ -2724,6 +3369,7 @@ function attachResize(handle, el) {
         function up() {
             window.removeEventListener('pointermove', move);
             window.removeEventListener('pointerup', up);
+            edSmartWhiteout(el);
         }
         window.addEventListener('pointermove', move);
         window.addEventListener('pointerup', up);
@@ -2734,14 +3380,9 @@ function attachResize(handle, el) {
 // (sinon : tout sélectionner — utile pour le placeholder d'un texte ajouté)
 function startEditingText(el, caretPoint) {
     if (!el || el.dataset.type !== 'text') return;
-    // Reprise d'édition d'une ligne déjà validée : restaurer la vue d'édition
-    if (el.classList.contains('ed-committed')) {
-        el.querySelectorAll('.ed-diff-suffix').forEach(s => s.remove());
-        const cc = el.querySelector('.editor-text-content');
-        if (cc) cc.style.visibility = '';
-        el.style.background = '#ffffff';
-        el.classList.remove('ed-committed');
-    }
+    // Historique : un texte déjà présent est mémorisé avant d'être modifié
+    if (!el._fresh) edHistoryPush();
+    el._fresh = false;
     el.classList.add('editing');
     selectEditor(el);
     const c = el.querySelector('.editor-text-content');
@@ -2797,33 +3438,15 @@ function startEditingText(el, caretPoint) {
         }
     }, 0);
 
-    // Entrée = valider pour un texte existant (mono-ligne d'origine),
-    // Maj+Entrée = saut de ligne
-    const onKey = (ev) => {
-        if (ev.key === 'Enter' && !ev.shiftKey && el.dataset.existing === '1') {
-            ev.preventDefault();
-            c.blur();
-        }
-    };
+    // Échap = valider (Entrée insère une nouvelle ligne)
+    const onKey = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); c.blur(); } };
     c.addEventListener('keydown', onKey);
 
     const onBlur = () => {
         el.classList.remove('editing');
         const txt = (c.innerText || '').replace(/\r/g, '');
         if (!txt.trim()) {
-            removeEditorEl(el);
-        } else if (el.dataset.existing === '1') {
-            const meta = el._lineMeta;
-            if (meta && txt === meta.str) {
-                // Aucune modification : la ligne d'origine reste telle quelle
-                removeEditorEl(el);
-            } else {
-                // Validé : à l'écran, seule la partie modifiée reste couverte,
-                // le début de la ligne redevient les pixels d'origine du PDF
-                el.dataset.committedText = txt;
-                renderExistingDiffView(el, txt);
-                if (editorSelected === el) deselectEditor();
-            }
+            removeEditorEl(el, true);
         } else if (editorSelected === el) {
             // Désélectionner : la modification est validée. Sinon un Backspace
             // ultérieur supprimerait toute la boîte (perçu comme "annulation").
@@ -2835,60 +3458,6 @@ function startEditingText(el, caretPoint) {
     c.addEventListener('blur', onBlur);
 }
 
-// Vue "diff" après validation d'une ligne existante : la boîte devient
-// transparente sur le préfixe inchangé (les vrais glyphes du PDF
-// réapparaissent) et seul le suffixe modifié reste réécrit sur fond blanc
-let _measureCtx = null;
-function renderExistingDiffView(el, newText) {
-    const meta = el._lineMeta;
-    const c = el.querySelector('.editor-text-content');
-    if (!meta || !c) return;
-    el.querySelectorAll('.ed-diff-suffix').forEach(s => s.remove());
-
-    const orig = meta.str;
-    let p = 0;
-    while (p < newText.length && p < orig.length && newText[p] === orig[p]) p++;
-
-    // Point de divergence en px canvas (interpolation dans le fragment)
-    if (!_measureCtx) _measureCtx = document.createElement('canvas').getContext('2d');
-    _measureCtx.font = '16px Helvetica, Arial, sans-serif';
-    let xDivC;
-    if (p >= orig.length) {
-        const lp = meta.parts[meta.parts.length - 1];
-        xDivC = lp.cx + lp.cw;
-    } else {
-        xDivC = meta.parts[0].cx;
-        for (const pt of meta.parts) {
-            const start = pt.lineOffset, end = start + pt.str.length;
-            if (p <= start) { xDivC = pt.cx; break; }
-            if (p < end) {
-                const whole = _measureCtx.measureText(pt.str).width || 1;
-                const pre = _measureCtx.measureText(pt.str.slice(0, p - start)).width;
-                xDivC = pt.cx + pt.cw * (pre / whole);
-                break;
-            }
-            xDivC = pt.cx + pt.cw;
-        }
-    }
-
-    const dispScale = parseFloat(el.dataset.dispScale) || 1;
-    const lineCx = parseFloat(el.dataset.lineCx) || 0;
-    const lineCw = parseFloat(el.dataset.lineCw) || 0;
-    const offset = Math.max(0, (xDivC - lineCx) * dispScale);
-
-    const suffix = document.createElement('span');
-    suffix.className = 'ed-diff-suffix';
-    suffix.textContent = newText.slice(p);
-    suffix.style.left = offset + 'px';
-    // Couvre aussi la fin de l'ancienne ligne si le nouveau texte est plus court
-    suffix.style.minWidth = Math.max(4, (lineCx + lineCw - xDivC) * dispScale + 3) + 'px';
-    el.appendChild(suffix);
-
-    c.style.visibility = 'hidden';
-    el.style.background = 'transparent';
-    el.classList.add('ed-committed');
-}
-
 // Clic sur le document en mode ajout / désélection
 if (documentPreview) {
     documentPreview.addEventListener('pointerdown', (e) => {
@@ -2897,7 +3466,9 @@ if (documentPreview) {
         if (editorTool === 'select') { deselectEditor(); return; }
 
         // Modifier le texte existant : les cibles cliquables gèrent le clic
-        if (editorTool === 'edit-text') return;
+        if (editorTool === 'edit-text') { if (edLineEditor) commitLineEditor(); return; }
+        // Gomme : glisser un rectangle (l'outil reste actif)
+        if (editorTool === 'erase') { e.preventDefault(); edStartErase(e); return; }
 
         const rect = documentPreview.getBoundingClientRect();
         const x = e.clientX - rect.left;
@@ -2950,7 +3521,16 @@ document.querySelectorAll('.ed-color-swatch').forEach(sw => {
         editorColor = sw.dataset.edColor;
         document.querySelectorAll('.ed-color-swatch').forEach(s => s.classList.remove('active'));
         sw.classList.add('active');
+        if (edLineEditor) {
+            // Couleur d'une ligne existante (appliquée à la validation)
+            const c = parseColor(editorColor);
+            edLineEditor.opts.color = [c.r, c.g, c.b];
+            edLineEditor.c.style.color = editorColor;
+            edLineEditor.c.focus();
+            return;
+        }
         if (editorSelected) {
+            edHistoryPush();
             const t = editorSelected.dataset.type;
             if (t === 'text') {
                 editorSelected.style.color = editorColor;
@@ -2965,9 +3545,18 @@ document.querySelectorAll('.ed-color-swatch').forEach(sw => {
 });
 
 if (edFontSizeInput) {
+    let sizeHist = false;
+    edFontSizeInput.addEventListener('pointerdown', () => { sizeHist = false; });
     edFontSizeInput.addEventListener('input', () => {
+        if (edLineEditor) {
+            const px = parseFloat(edFontSizeInput.value) || edLineEditor.baseFontPx;
+            edLineEditor.opts.sizeScale = px / edLineEditor.baseFontPx;
+            edLineEditor.c.style.fontSize = px + 'px';
+            return;
+        }
         editorFontSize = parseInt(edFontSizeInput.value) || 18;
         if (editorSelected && editorSelected.dataset.type === 'text') {
+            if (!sizeHist) { edHistoryPush(); sizeHist = true; }
             editorSelected.style.fontSize = editorFontSize + 'px';
         }
     });
@@ -2976,6 +3565,7 @@ if (edFontSizeInput) {
 if (edBoldBtn) {
     edBoldBtn.addEventListener('click', () => {
         if (editorSelected && editorSelected.dataset.type === 'text') {
+            edHistoryPush();
             const bold = editorSelected.style.fontWeight === '700';
             editorSelected.style.fontWeight = bold ? '400' : '700';
             editorBold = !bold;
@@ -2991,12 +3581,61 @@ if (edDeleteBtn) {
     edDeleteBtn.addEventListener('click', () => { if (editorSelected) removeEditorEl(editorSelected); });
 }
 
+if (edItalicBtn) {
+    edItalicBtn.addEventListener('click', () => {
+        if (editorSelected && editorSelected.dataset.type === 'text') {
+            edHistoryPush();
+            const it = editorSelected.style.fontStyle === 'italic';
+            editorSelected.style.fontStyle = it ? 'normal' : 'italic';
+            editorItalic = !it;
+        } else editorItalic = !editorItalic;
+        edItalicBtn.classList.toggle('active', editorItalic);
+    });
+}
+
+if (edFontSel) {
+    edFontSel.addEventListener('change', () => {
+        editorFont = edFontSel.value;
+        if (editorSelected && editorSelected.dataset.type === 'text') {
+            edHistoryPush();
+            editorSelected.dataset.font = editorFont;
+            editorSelected.style.fontFamily = ED_CSS_FONT[editorFont];
+        }
+    });
+}
+
+// Annuler / Rétablir (boutons et Ctrl+Z / Ctrl+Maj+Z / Ctrl+Y)
+const edUndoBtn = document.getElementById('ed-undo'), edRedoBtn = document.getElementById('ed-redo');
+if (edUndoBtn) edUndoBtn.addEventListener('click', () => edUndo());
+if (edRedoBtn) edRedoBtn.addEventListener('click', () => edRedo());
+document.addEventListener('keydown', (e) => {
+    if (!editorMode || !(e.ctrlKey || e.metaKey)) return;
+    const tgt = e.target;
+    if (tgt && (tgt.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(tgt.tagName))) return;
+    const k = e.key.toLowerCase();
+    if (k === 'z' && !e.shiftKey) { e.preventDefault(); edUndo(); }
+    else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); edRedo(); }
+});
+
+// Ajouter des pages (PDF ou images)
+const edAddPagesBtn = document.getElementById('ed-add-pages');
+const edAddPagesInput = document.getElementById('ed-add-pages-input');
+if (edAddPagesBtn && edAddPagesInput) {
+    edAddPagesBtn.addEventListener('click', () => edAddPagesInput.click());
+    edAddPagesInput.addEventListener('change', async () => {
+        const files = Array.from(edAddPagesInput.files || []);
+        edAddPagesInput.value = '';
+        await edAddPages(files);
+    });
+}
+
 const editorClearBtn = document.getElementById('editor-clear');
 if (editorClearBtn) {
     editorClearBtn.addEventListener('click', () => {
         if (!editorOverlay) return;
         if (!editorOverlay.querySelector('.editor-el')) return;
         if (confirm('Supprimer tous les éléments ajoutés ?')) {
+            edHistoryPush();
             editorOverlay.querySelectorAll('.editor-el').forEach(e => e.remove());
             deselectEditor();
         }
@@ -3014,9 +3653,12 @@ document.addEventListener('keydown', (e) => {
 });
 
 function resetEditor() {
+    closeLineEditor();
+    edEncryptedWarned = false;
     if (editorOverlay) editorOverlay.querySelectorAll('.editor-el').forEach(e => e.remove());
     removeEditTextTargets();
-    editedLineKeys.clear();
+    edSession = null;
+    edHistoryReset();
     deselectEditor();
     setEditorTool('select');
 }
@@ -3042,7 +3684,7 @@ async function embedEditorElements(pdfDoc, pages) {
     if (!els.length) return;
 
     const { rgb, StandardFonts } = PDFLib;
-    let helv = null, helvBold = null;
+    const fontCache = {};
 
     const pagesContainer = document.getElementById('pdf-pages-container');
     const containers = pagesContainer ? Array.from(pagesContainer.querySelectorAll('.pdf-page-container')) : null;
@@ -3083,7 +3725,8 @@ async function embedEditorElements(pdfDoc, pages) {
         const type = el.dataset.type;
 
         if (type === 'whiteout') {
-            page.drawRectangle({ x, y, width: w, height: h, color: rgb(1, 1, 1) });
+            const bc = parseColor(el.dataset.color || '#FFFFFF');
+            page.drawRectangle({ x, y, width: w, height: h, color: rgb(bc.r, bc.g, bc.b) });
         } else if (type === 'rect') {
             const c = parseColor(el.dataset.color || '#7C3AED');
             page.drawRectangle({
@@ -3100,146 +3743,32 @@ async function embedEditorElements(pdfDoc, pages) {
                 } catch (err) { console.warn('Export image éditeur:', err); }
             }
         } else if (type === 'text') {
-            if (!helv) {
-                helv = await pdfDoc.embedFont(StandardFonts.Helvetica);
-                helvBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-            }
             const bold = el.style.fontWeight === '700';
-            const font = bold ? helvBold : helv;
+            const italic = el.style.fontStyle === 'italic';
+            const fam = el.dataset.font || 'Helvetica';
+            const stdName = fam === 'Times'
+                ? (bold && italic ? 'TimesRomanBoldItalic' : bold ? 'TimesRomanBold' : italic ? 'TimesRomanItalic' : 'TimesRoman')
+                : fam === 'Courier'
+                    ? (bold && italic ? 'CourierBoldOblique' : bold ? 'CourierBold' : italic ? 'CourierOblique' : 'Courier')
+                    : (bold && italic ? 'HelveticaBoldOblique' : bold ? 'HelveticaBold' : italic ? 'HelveticaOblique' : 'Helvetica');
+            if (!fontCache[stdName]) fontCache[stdName] = await pdfDoc.embedFont(StandardFonts[stdName]);
+            const font = fontCache[stdName];
             const col = parseColor(el.style.color || '#111111');
             const content = el.querySelector('.editor-text-content');
-            // Ligne existante validée : innerText d'un contenu masqué n'est pas
-            // fiable, on utilise le texte mémorisé à la validation
-            const text = (el.dataset.existing === '1' && el.dataset.committedText)
-                ? el.dataset.committedText
-                : (content ? content.innerText : '').replace(/\r/g, '');
+            const text = (content ? content.innerText : '').replace(/\r/g, '');
             const lines = text.split('\n');
-
-            // Texte existant modifié : export DIFFÉRENTIEL — le texte avant le
-            // point de modification n'est PAS touché (il garde sa police
-            // d'origine, au pixel près) ; on ne masque et ne réécrit qu'à
-            // partir du premier caractère qui change, la suite est décalée
-            // comme dans un traitement de texte.
-            if (el.dataset.existing === '1') {
-                const op = parseInt(el.dataset.origPage) || pageNum;
-                if (op < 1 || op > pages.length) continue;
-                const opage = pages[op - 1];
-                const os = opage.getSize();
-                const ox = (parseFloat(el.dataset.origFracX) || 0) * os.width;
-                const ow = (parseFloat(el.dataset.origFracW) || 0) * os.width;
-                const oh = (parseFloat(el.dataset.origFracH) || 0) * os.height;
-                const oy = os.height - ((parseFloat(el.dataset.origFracY) || 0) * os.height) - oh;
-
-                // Delta si l'utilisateur a déplacé la boîte (px écran -> points PDF)
-                let dxPdf = 0, dyPdf = 0;
-                const opCont = pagesContainer ? pagesContainer.querySelector(`.pdf-page-container[data-page-number="${op}"]`) : null;
-                const opCanvas = opCont ? opCont.querySelector('.pdf-page-canvas') : documentPreview.querySelector('canvas, img');
-                if (opCanvas) {
-                    const ocr = opCanvas.getBoundingClientRect();
-                    const initLeft = parseFloat(el.dataset.initLeft) || 0;
-                    const initTop = parseFloat(el.dataset.initTop) || 0;
-                    const curLeft = parseFloat(el.style.left) || initLeft;
-                    const curTop = parseFloat(el.style.top) || initTop;
-                    dxPdf = (curLeft - initLeft) * (os.width / ocr.width);
-                    dyPdf = (curTop - initTop) * (os.height / ocr.height);
-                }
-                const initFontPx = parseFloat(el.dataset.initFontPx) || 1;
-                const curFontPx = parseFloat(el.style.fontSize) || initFontPx;
-                const drawSize = (parseFloat(el.dataset.pdfSize) || 12) * (curFontPx / initFontPx);
-                const baseY = (parseFloat(el.dataset.pdfBaseline) || oy) - dyPdf;
-
-                const meta = el._lineMeta;
-                const untouchedBox = Math.abs(dxPdf) < 0.5 && Math.abs(dyPdf) < 0.5 &&
-                                     Math.abs(curFontPx - initFontPx) < 0.5;
-                const newText = lines.join('\n');
-
-                if (meta && untouchedBox && lines.length === 1) {
-                    const orig = meta.str;
-                    if (newText === orig) continue;   // aucun changement : ne rien toucher
-
-                    // Préfixe commun : intact dans le PDF final
-                    let p = 0;
-                    while (p < newText.length && p < orig.length && newText[p] === orig[p]) p++;
-
-                    // Position x du point de divergence (interpolation dans le
-                    // fragment d'origine via les largeurs Helvetica relatives)
-                    let xDiv;
-                    if (p >= orig.length) {
-                        const lp = meta.parts[meta.parts.length - 1];
-                        xDiv = lp.pdfX + (lp.pdfW || 0);
-                    } else {
-                        xDiv = meta.parts[0].pdfX;
-                        for (const pt of meta.parts) {
-                            const start = pt.lineOffset, end = pt.lineOffset + pt.str.length;
-                            if (p <= start) { xDiv = pt.pdfX; break; }
-                            if (p < end) {
-                                const whole = sanitizeWinAnsi(pt.str);
-                                const pre = sanitizeWinAnsi(pt.str.slice(0, p - start));
-                                let ratio = 0;
-                                try {
-                                    const wAll = helv.widthOfTextAtSize(whole || ' ', 10);
-                                    ratio = wAll > 0 ? helv.widthOfTextAtSize(pre, 10) / wAll : 0;
-                                } catch (e2) { ratio = (p - start) / Math.max(1, pt.str.length); }
-                                xDiv = pt.pdfX + (pt.pdfW || 0) * ratio;
-                                break;
-                            }
-                            xDiv = pt.pdfX + (pt.pdfW || 0);   // p après ce fragment
-                        }
-                    }
-
-                    // Masquer uniquement de xDiv à la fin de la ligne
-                    const maskR = ox + ow + 4;
-                    opage.drawRectangle({
-                        x: xDiv - 0.5,
-                        y: oy - oh * 0.32,
-                        width: Math.max(2, maskR - xDiv + 0.5),
-                        height: oh * 1.5,
-                        color: rgb(1, 1, 1)
-                    });
-                    // Réécrire le suffixe modifié à partir du point exact
-                    const suffix = sanitizeWinAnsi(newText.slice(p));
-                    if (suffix) {
-                        try {
-                            opage.drawText(suffix, {
-                                x: xDiv, y: baseY,
-                                size: drawSize, font, color: rgb(col.r, col.g, col.b)
-                            });
-                        } catch (err) { console.warn('Export texte existant:', err); }
-                    }
-                    continue;
-                }
-
-                // Boîte déplacée/redimensionnée ou multi-lignes :
-                // masque complet + réécriture complète
-                opage.drawRectangle({
-                    x: ox - 2,
-                    y: oy - oh * 0.32,
-                    width: ow + 4,
-                    height: oh * 1.5,
-                    color: rgb(1, 1, 1)
-                });
-                const baseX = (parseFloat(el.dataset.pdfX) || ox) + dxPdf;
-                const lineHpt = drawSize * 1.2;
-                for (let i = 0; i < lines.length; i++) {
-                    const ln = sanitizeWinAnsi(lines[i]);
-                    if (!ln) continue;
-                    try {
-                        opage.drawText(ln, {
-                            x: baseX, y: baseY - i * lineHpt,
-                            size: drawSize, font, color: rgb(col.r, col.g, col.b)
-                        });
-                    } catch (err) { console.warn('Export texte existant:', err); }
-                }
-                continue;
-            }
 
             // Texte AJOUTÉ : position dérivée de la boîte à l'écran
             const sizePt = (parseFloat(el.style.fontSize) || 18) * scaleX;
             const lineH = sizePt * 1.25;
-            const padL = 4 * scaleX, padT = 2 * scaleX;
+            const cs = getComputedStyle(el), cc = content ? getComputedStyle(content) : null;
+            const padL = ((parseFloat(cs.paddingLeft) || 0) + (cc ? parseFloat(cc.paddingLeft) || 0 : 0)) * scaleX;
+            const padT = ((parseFloat(cs.paddingTop) || 0) + (cc ? parseFloat(cc.paddingTop) || 0 : 0)) * scaleX;
             const topBaseline = (ph - yTop) - padT - sizePt * 0.82;
+            // Caractères de la police (WinAnsi : accents, €, guillemets…)
+            const charset = new Set(font.getCharacterSet());
             for (let i = 0; i < lines.length; i++) {
-                const ln = sanitizeWinAnsi(lines[i]);
+                const ln = Array.from(lines[i]).filter(ch => charset.has(ch.codePointAt(0))).join('');
                 if (!ln) continue;
                 try {
                     page.drawText(ln, {
@@ -3312,7 +3841,7 @@ async function scanLoadFile(file) {
         }
         const bw = bmp.width || bmp.naturalWidth, bh = bmp.height || bmp.naturalHeight;
         // Plafonner la source (mémoire + perfs)
-        const maxSide = 3000;
+        const maxSide = 4000;
         const s = Math.min(1, maxSide / Math.max(bw, bh));
         const src = document.createElement('canvas');
         src.width = Math.round(bw * s); src.height = Math.round(bh * s);
@@ -3414,7 +3943,12 @@ if (scanVersionEl) scanVersionEl.textContent = APP_VERSION;
 const scanCam = {
     open: false, stream: null, track: null,
     torchOn: false,         // flash (lampe) allumé
-    torchWanted: false,     // préférence mémorisée : flash à l'ouverture
+    torchWanted: true,      // préférence mémorisée : flash allumé (par défaut)
+    photoFlash: false,      // pas de lampe, mais éclair possible à la prise de vue
+    photoCaps: null,        // capacités photo (ImageCapture) du flux courant
+    probed: false,          // recherche de l'objectif avec flash déjà faite
+    sharpHist: [],          // netteté mesurée récemment { t, s }
+    dark: false,            // scène trop sombre
     torchSupported: null,   // null = inconnu, true/false une fois testé
     notice: null,           // message ponctuel { text, until } prioritaire
     auto: true,
@@ -3435,7 +3969,8 @@ const scanCam = {
 
 try {
     scanCam.auto = localStorage.getItem('scanCamMode') !== 'manual';
-    scanCam.torchWanted = localStorage.getItem('scanCamTorch') === 'on';
+    // Flash activé par défaut (seul un « non » explicite le désactive)
+    scanCam.torchWanted = localStorage.getItem('scanCamTorch') !== 'off';
 } catch (e) { /* stockage indisponible */ }
 
 // Distance max entre coins homologues, en fraction de la diagonale
@@ -3499,30 +4034,47 @@ function scanCamFallback(err) {
     scanCamMsg.style.display = 'block';
 }
 
+const SCAN_HD = { width: { ideal: 2560 }, height: { ideal: 1920 } };
+
 async function scanCamStartStream() {
     const session = scanCam.session;
-    const base = { facingMode: { ideal: 'environment' } };
-    let stream;
-    try {
-        // Haute définition 4:3 si possible : la photo est prise dans le flux
-        stream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: Object.assign({ width: { ideal: 2560 }, height: { ideal: 1920 } }, base)
-        });
-    } catch (err) {
-        if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) throw err;
-        stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: base });
+    let preferred = null;
+    try { preferred = localStorage.getItem('scanCamDevice'); } catch (e) { /* ignoré */ }
+    // Objectif mémorisé (celui qui a le flash), sinon caméra arrière ;
+    // haute définition 4:3 si possible
+    const tries = [];
+    if (preferred) tries.push(Object.assign({ deviceId: { exact: preferred } }, SCAN_HD));
+    tries.push(Object.assign({ facingMode: { ideal: 'environment' } }, SCAN_HD));
+    tries.push({ facingMode: { ideal: 'environment' } });
+    let stream = null, lastErr = null;
+    for (const video of tries) {
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: false, video });
+            break;
+        } catch (err) {
+            lastErr = err;
+            if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) throw err;
+            if (video.deviceId) { try { localStorage.removeItem('scanCamDevice'); } catch (e) { /* ignoré */ } }
+        }
     }
-    // Fermé, rouvert ou passé en arrière-plan pendant la demande d'accès :
-    // ce flux est périmé, l'éteindre (sinon la caméra resterait allumée)
+    if (!stream) throw lastErr || new Error('Caméra indisponible');
+    if (!(await scanCamAttachStream(stream, session))) return;
+    scanCamSetupTorch(session);   // sans attendre : la vidéo est déjà visible
+}
+
+// Branche un flux sur la vue caméra (et relance l'analyse). Faux si le flux
+// est périmé : caméra fermée, rouverte ou app passée en arrière-plan entre-temps
+async function scanCamAttachStream(stream, session) {
     if (!scanCam.open || session !== scanCam.session || document.hidden) {
         stream.getTracks().forEach(t => t.stop());
-        return;
+        return false;
     }
     scanCamStopStream();
     scanCam.stream = stream;
     scanCam.track = stream.getVideoTracks()[0] || null;
     scanCam.torchOn = false;
+    scanCam.photoCaps = null;
+    scanCam.sharpHist = [];
     scanCamTorchUI();
     let caps = {};
     try { caps = (scanCam.track && scanCam.track.getCapabilities) ? scanCam.track.getCapabilities() : {}; } catch (e) { caps = {}; }
@@ -3541,7 +4093,7 @@ async function scanCamStartStream() {
     try { await scanCamVideo.play(); } catch (e) { /* autoplay muet : déjà lancé */ }
     scanCamLayout();
     scanCamStartLoops();
-    scanCamSetupTorch(session);   // sans attendre : la vidéo est déjà visible
+    return true;
 }
 
 function scanCamStopStream() {
@@ -3600,13 +4152,17 @@ function scanCamStartLoops() {
 }
 
 // ---------- Flash (lampe torche de la caméra) ----------
+// Allumé par défaut. Trois cas selon l'appareil : lampe pilotable (allumée en
+// continu : la détection voit mieux, la photo est éclairée), seulement un
+// éclair à la prise de vue, ou rien (repli : appareil photo du téléphone).
 function scanCamTorchUI() {
     if (!scanCamTorch) return;
-    scanCamTorch.classList.toggle('on', scanCam.torchOn);
-    scanCamTorch.classList.toggle('unsupported', scanCam.torchSupported === false);
-    scanCamTorch.setAttribute('aria-pressed', scanCam.torchOn ? 'true' : 'false');
-    scanCamTorch.title = scanCam.torchSupported === false ? 'Flash non disponible en direct'
-        : scanCam.torchOn ? 'Éteindre le flash' : 'Allumer le flash';
+    const on = scanCam.torchOn || (scanCam.photoFlash && scanCam.torchWanted);
+    scanCamTorch.classList.toggle('on', on);
+    scanCamTorch.classList.toggle('unsupported', scanCam.torchSupported === false && !scanCam.photoFlash);
+    scanCamTorch.setAttribute('aria-pressed', on ? 'true' : 'false');
+    scanCamTorch.title = scanCam.torchSupported === false && !scanCam.photoFlash ? 'Flash non disponible en direct'
+        : on ? 'Éteindre le flash' : 'Allumer le flash';
 }
 
 // Allume/éteint le flash ; vrai si l'appareil l'a effectivement appliqué.
@@ -3633,31 +4189,221 @@ async function scanCamApplyTorch(on) {
     return applied === on;
 }
 
-// Chrome Android n'annonce souvent le flash qu'une fois la vidéo lancée, et
-// certains appareils ne le pilotent qu'après création d'un ImageCapture :
-// on teste donc plusieurs fois, puis on rallume le flash si demandé.
-async function scanCamSetupTorch(session) {
-    const track = scanCam.track;
-    if (!track) return;
+// La piste vidéo pilote-t-elle une lampe ? Chrome Android ne l'annonce
+// souvent qu'une fois la vidéo lancée, et certains appareils seulement après
+// création d'un ImageCapture : plusieurs essais espacés.
+async function scanCamTrackHasTorch(track, isStale, waits) {
     try {
         if (typeof ImageCapture !== 'undefined') {
             await new ImageCapture(track).getPhotoCapabilities().catch(() => {});
         }
     } catch (e) { /* ImageCapture indisponible */ }
-    let supported = false;
-    for (const wait of [0, 400, 1200]) {
+    for (const wait of waits) {
         if (wait) await new Promise(r => setTimeout(r, wait));
-        if (!scanCam.open || session !== scanCam.session || track !== scanCam.track) return;
+        if (isStale()) return false;
         try {
             const caps = track.getCapabilities ? track.getCapabilities() : {};
-            if (caps.torch) { supported = true; break; }
+            if (caps.torch) return true;
         } catch (e) { /* ignoré */ }
     }
-    if (supported) scanCam.torchSupported = true;
-    else if (scanCam.torchSupported === null) scanCam.torchSupported = false;
+    return false;
+}
+
+async function scanCamSetupTorch(session) {
+    const track = scanCam.track;
+    if (!track) return;
+    const stale = () => !scanCam.open || session !== scanCam.session || track !== scanCam.track;
+    const supported = await scanCamTrackHasTorch(track, stale, [0, 400, 1200]);
+    if (stale()) return;
+    // Téléphone à plusieurs objectifs : le navigateur a pu ouvrir un objectif
+    // sans flash. On cherche (une fois, puis mémorisé) celui qui en a un.
+    if (!supported && !scanCam.probed) {
+        scanCam.probed = true;
+        if (await scanCamProbeTorchCamera(session, track)) return;   // nouveau flux : setup relancé
+        if (stale()) return;
+    }
+    // Capacités photo : résolution maximale, éclair à la prise de vue
+    try {
+        if (typeof ImageCapture !== 'undefined') {
+            scanCam.photoCaps = await new ImageCapture(track).getPhotoCapabilities();
+        }
+    } catch (e) { scanCam.photoCaps = null; }
+    if (stale()) return;
+    const fl = (scanCam.photoCaps && scanCam.photoCaps.fillLightMode) || [];
+    scanCam.torchSupported = supported;
+    scanCam.photoFlash = !supported && fl.indexOf('flash') >= 0;
     scanCamTorchUI();
-    // Préférence mémorisée : flash rallumé à chaque ouverture de la caméra
-    if (scanCam.torchWanted) await scanCamApplyTorch(true);
+    if (scanCam.torchWanted && supported) await scanCamApplyTorch(true);
+}
+
+// Essaie les autres objectifs arrière jusqu'à trouver celui qui a un flash ;
+// le résultat est mémorisé (pas de nouvelle recherche aux ouvertures suivantes)
+async function scanCamProbeTorchCamera(session, curTrack) {
+    let devs = [];
+    try { devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput'); } catch (e) { return false; }
+    const sig = devs.map(d => d.deviceId).sort().join('|');
+    let cached = null;
+    try { cached = JSON.parse(localStorage.getItem('scanCamProbe') || 'null'); } catch (e) { cached = null; }
+    if (cached && cached.sig === sig) return false;          // déjà cherché : aucun
+    const remember = (found) => { try { localStorage.setItem('scanCamProbe', JSON.stringify({ sig, found })); } catch (e) { /* ignoré */ } };
+    let curId = '';
+    try { curId = curTrack.getSettings().deviceId || ''; } catch (e) { /* ignoré */ }
+    const front = /front|avant|user|selfie|facetime/i;
+    const cands = devs.filter(d => d.deviceId && d.deviceId !== curId && !front.test(d.label || ''));
+    if (!cands.length) { remember(''); return false; }
+    const stale = () => !scanCam.open || session !== scanCam.session;
+    scanCam.notice = { text: 'Recherche du flash…', until: performance.now() + 8000 };
+    scanCamUpdateStatus();
+    for (const d of cands) {
+        if (stale()) return true;
+        scanCamStopStream();          // un seul objectif ouvert à la fois sur téléphone
+        let st = null;
+        try {
+            st = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ deviceId: { exact: d.deviceId } }, SCAN_HD) });
+        } catch (e) { continue; }
+        const t = st.getVideoTracks()[0];
+        let facing = '';
+        try { facing = t.getSettings().facingMode || ''; } catch (e) { /* ignoré */ }
+        const ok = facing !== 'user' && await scanCamTrackHasTorch(t, stale, [150, 400]);
+        if (ok && !stale()) {
+            try { localStorage.setItem('scanCamDevice', d.deviceId); } catch (e) { /* ignoré */ }
+            remember(d.deviceId);
+            scanCam.notice = null;
+            if (await scanCamAttachStream(st, session)) scanCamSetupTorch(session);
+            return true;
+        }
+        st.getTracks().forEach(x => x.stop());
+    }
+    remember('');
+    scanCam.notice = null;
+    if (stale()) return true;
+    // Aucun objectif avec flash : retour à la caméra d'origine
+    let back = null;
+    try {
+        back = await navigator.mediaDevices.getUserMedia({ audio: false,
+            video: Object.assign(curId ? { deviceId: { exact: curId } } : { facingMode: { ideal: 'environment' } }, SCAN_HD) });
+    } catch (e) {
+        try { back = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' } } }); } catch (e2) { back = null; }
+    }
+    if (!back) { scanCloseCamera(); scanCamFallback(new Error('Caméra indisponible')); return true; }
+    if (await scanCamAttachStream(back, session)) scanCamSetupTorch(session);
+    return true;
+}
+
+// ---------- Netteté (anti-flou) ----------
+// Variance du laplacien sur la zone du document, en résolution native : une
+// image floue (bougé, mise au point en cours) a peu de détails fins.
+let scanSharpCv = null;
+function scanSharpness(source, sw, sh, quad) {
+    let x0 = 0, y0 = 0, x1 = sw, y1 = sh;
+    if (quad) {
+        const xs = quad.map(p => p.x * sw), ys = quad.map(p => p.y * sh);
+        const cx = xs.reduce((a, b) => a + b) / 4, cy = ys.reduce((a, b) => a + b) / 4;
+        // Zone intérieure (75 % du document) : pas de fond, pas de bords
+        x0 = cx + (Math.min(...xs) - cx) * 0.75; x1 = cx + (Math.max(...xs) - cx) * 0.75;
+        y0 = cy + (Math.min(...ys) - cy) * 0.75; y1 = cy + (Math.max(...ys) - cy) * 0.75;
+    }
+    let w = Math.max(16, x1 - x0), h = Math.max(16, y1 - y0);
+    // Fenêtre centrale d'au plus 480 px (pixels natifs : pas de réduction,
+    // qui masquerait justement le flou)
+    const n = 480;
+    if (w > n) { x0 += (w - n) / 2; w = n; }
+    if (h > n) { y0 += (h - n) / 2; h = n; }
+    x0 = Math.max(0, Math.min(sw - w, x0)); y0 = Math.max(0, Math.min(sh - h, y0));
+    const W = Math.round(w), H = Math.round(h);
+    if (!scanSharpCv) scanSharpCv = document.createElement('canvas');
+    if (scanSharpCv.width !== W || scanSharpCv.height !== H) { scanSharpCv.width = W; scanSharpCv.height = H; }
+    const c = scanSharpCv.getContext('2d', { willReadFrequently: true });
+    c.drawImage(source, Math.round(x0), Math.round(y0), W, H, 0, 0, W, H);
+    const d = c.getImageData(0, 0, W, H).data;
+    const g = new Float32Array(W * H);
+    let lum = 0;
+    for (let i = 0, j = 0; i < g.length; i++, j += 4) { g[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2]; lum += g[i]; }
+    let sum = 0, sum2 = 0, cnt = 0;
+    for (let y = 1; y < H - 1; y++) {
+        for (let x = 1; x < W - 1; x++) {
+            const i = y * W + x;
+            const l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - W] - g[i + W];
+            sum += l; sum2 += l * l; cnt++;
+        }
+    }
+    const mean = sum / Math.max(1, cnt);
+    return { s: sum2 / Math.max(1, cnt) - mean * mean, lum: lum / g.length };
+}
+
+// Image la plus nette parmi quelques images successives du flux
+async function scanCamSharpestFrame(first, quad) {
+    const v = scanCamVideo;
+    const vw = v.videoWidth, vh = v.videoHeight;
+    let best = first, bestS = scanSharpness(first, first.width, first.height, quad).s;
+    for (let k = 0; k < 4; k++) {
+        await new Promise(r => (v.requestVideoFrameCallback ? v.requestVideoFrameCallback(() => r()) : setTimeout(r, 70)));
+        if (!vw || !vh || !scanCam.stream) break;
+        const sv = scanSharpness(v, vw, vh, quad).s;
+        if (sv > bestS * 1.03) {
+            const c = document.createElement('canvas');
+            c.width = first.width; c.height = first.height;
+            c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+            best = c; bestS = sv;
+        }
+    }
+    return best;
+}
+
+// Photo pleine résolution du capteur (ImageCapture) : traitement photo du
+// téléphone (réduction du bruit, netteté, mise au point) et éclair si
+// demandé. Le cadrage est vérifié sur la photo elle-même ; en cas de doute
+// (champ différent du flux), on garde l'image du flux.
+async function scanCamTakePhoto(tracked, vw, vh) {
+    if (typeof ImageCapture === 'undefined' || !scanCam.track) return null;
+    try {
+        const ic = new ImageCapture(scanCam.track);
+        const caps = scanCam.photoCaps || await ic.getPhotoCapabilities().catch(() => null);
+        const settings = {};
+        if (caps && caps.imageWidth && caps.imageWidth.max && caps.imageHeight && caps.imageHeight.max) {
+            // Résolution maximale, plafonnée vers 4000 px (mémoire du téléphone)
+            const k = Math.min(1, 4032 / Math.max(caps.imageWidth.max, caps.imageHeight.max));
+            settings.imageWidth = Math.round(caps.imageWidth.max * k);
+            settings.imageHeight = Math.round(caps.imageHeight.max * k);
+        }
+        const fl = (caps && caps.fillLightMode) || [];
+        if (!scanCam.torchOn && scanCam.torchWanted && fl.indexOf('flash') >= 0) settings.fillLightMode = 'flash';
+        const timeout = new Promise(r => setTimeout(() => r(null), 6000));
+        const blob = await Promise.race([
+            ic.takePhoto(settings).catch(() => ic.takePhoto().catch(() => null)),
+            timeout
+        ]);
+        if (!blob) return null;
+        const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(blob));
+        const va = vw / vh, pa = bmp.width / bmp.height;
+        let rots;
+        if (Math.abs(pa - va) / va < 0.04) rots = [0];
+        else if (Math.abs(1 / pa - va) / va < 0.04) rots = [90, 270];
+        else { if (bmp.close) bmp.close(); return null; }
+        let best = null;
+        for (const rot of rots) {
+            const swap = rot % 180 !== 0;
+            const bw = swap ? bmp.height : bmp.width, bh = swap ? bmp.width : bmp.height;
+            const k = Math.min(1, 4000 / Math.max(bw, bh));
+            const c = document.createElement('canvas');
+            c.width = Math.round(bw * k); c.height = Math.round(bh * k);
+            const g = c.getContext('2d');
+            g.imageSmoothingQuality = 'high';
+            g.translate(c.width / 2, c.height / 2);
+            g.rotate(rot * Math.PI / 180);
+            const dw = (swap ? c.height : c.width), dh = (swap ? c.width : c.height);
+            g.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+            const r = await scanCamAnalyzeSource(c, c.width, c.height, 420);
+            const okQuad = r && !r.relaxed && (!tracked || scanQuadDist(r.quad, tracked, c.width, c.height) < 0.05);
+            if (okQuad && (!best || r.confidence > best.detected.confidence)) best = { canvas: c, detected: r };
+            if (okQuad && tracked) break;
+        }
+        if (bmp.close) bmp.close();
+        return best;
+    } catch (e) {
+        console.warn('Photo pleine résolution indisponible :', e);
+        return null;
+    }
 }
 
 // Analyse d'une image RGBA réduite : dans le Worker si possible (interface
@@ -3779,9 +4525,18 @@ function scanCamOnDetection(res, vw, vh) {
             const cut = res.partial || q.some(p => p.x < m || p.y < m || p.x > 1 - m || p.y > 1 - m);
             const area = polygonArea(q.map(p => [p.x, p.y]));
             scanCam.hint = cut ? 'far' : area < 0.15 ? 'near' : res.confidence < SCAN_AUTO_CONF ? 'weak' : '';
+            // Netteté de la zone du document (pixels natifs du flux)
+            const sh = scanSharpness(scanCamVideo, vw, vh, scanCam.target);
+            scanCam.sharpHist.push({ t: now, s: sh.s });
+            scanCam.sharpHist = scanCam.sharpHist.filter(e => now - e.t < 2500);
         }
     } else {
         scanCam.candidate = null;
+        // Scène trop sombre (nuit, pièce éteinte) : le dire plutôt que chercher
+        // en vain
+        if (!scanCam.target && scanCamVideo.videoWidth) {
+            scanCam.dark = scanSharpness(scanCamVideo, vw, vh, null).lum < 38;
+        }
         // Une analyse manquée isolée est tolérée ; au-delà, on repart de zéro
         if (now - scanCam.lastSeen > 350) { scanCam.anchor = null; scanCam.stableSince = now; }
         if (now - scanCam.lastSeen > SCAN_LOST_MS) {
@@ -3794,13 +4549,23 @@ function scanCamOnDetection(res, vw, vh) {
     scanCamUpdateStatus();
     // Capture automatique : uniquement sur une analyse valide et confirmée
     if (valid && !scanCam.candidate && scanCam.auto && scanCamReady(now) &&
-        now - scanCam.stableSince >= SCAN_HOLD_MS) {
+        now - scanCam.stableSince >= SCAN_HOLD_MS && scanCamSharpOk()) {
         scanCamCapture(true);
     }
 }
 
 function scanCamReady(now) {
     return !!scanCam.target && !scanCam.hint && now - scanCam.lastSeen < 500;
+}
+
+// Image nette maintenant ? La netteté courante doit approcher le meilleur
+// de ces 2,5 dernières secondes (mise au point terminée, pas de bougé)
+function scanCamSharpOk() {
+    const h = scanCam.sharpHist;
+    if (h.length < 3) return false;
+    const cur = h[h.length - 1].s;
+    const best = Math.max(...h.map(e => e.s));
+    return cur >= best * 0.82;
 }
 
 function scanCamSetStatus(text, ok) {
@@ -3821,9 +4586,12 @@ function scanCamUpdateStatus() {
         near: 'Rapprochez-vous du document',
         weak: 'Placez le document sur un fond contrasté'
     };
-    if (scanCam.hint && scanCam.target === null) scanCamSetStatus(msgs.search, false);
+    if (scanCam.hint && scanCam.target === null) {
+        scanCamSetStatus(scanCam.dark && !scanCam.torchOn ? 'Trop sombre — allumez le flash' : msgs.search, false);
+    }
     else if (scanCam.hint) scanCamSetStatus(msgs[scanCam.hint] || msgs.search, false);
     else if (scanCam.auto && scanCam.doubts >= 2) scanCamSetStatus('Cadrage incertain — appuyez sur le déclencheur', false);
+    else if (scanCam.auto && scanCam.sharpHist.length >= 3 && !scanCamSharpOk()) scanCamSetStatus('Mise au point…', true);
     else if (scanCam.auto) scanCamSetStatus('Ne bougez plus…', true);
     else scanCamSetStatus('Document détecté — prêt', true);
 }
@@ -3882,7 +4650,7 @@ async function scanCamCapture(auto) {
     if (!vw || !vh) return;
     scanCam.capturing = true;
     clearTimeout(scanCam.loopTimer);
-    const s = Math.min(1, 3000 / Math.max(vw, vh));
+    const s = Math.min(1, 4000 / Math.max(vw, vh));
     const src = document.createElement('canvas');
     src.width = Math.round(vw * s); src.height = Math.round(vh * s);
     src.getContext('2d').drawImage(v, 0, 0, src.width, src.height);
@@ -3908,7 +4676,19 @@ async function scanCamCapture(auto) {
         }
     }
 
-    scanCamSetStatus('Capture…', true);
+    // Image finale la plus nette possible : photo pleine résolution du
+    // capteur (avec éclair si demandé), sinon la meilleure de plusieurs
+    // images du flux
+    scanCamSetStatus('Capture… ne bougez pas', true);
+    let finalSrc = src, finalDet = fresh;
+    const photo = await scanCamTakePhoto(tracked, vw, vh);
+    if (photo) {
+        finalSrc = photo.canvas;
+        finalDet = photo.detected;
+    } else if (scanCam.stream) {
+        const best = await scanCamSharpestFrame(src, tracked);
+        if (best !== src) { finalSrc = best; finalDet = undefined; }
+    }
     if (scanCamFlashEl) {
         scanCamFlashEl.classList.remove('go');
         void scanCamFlashEl.offsetWidth;   // relancer l'animation
@@ -3920,8 +4700,8 @@ async function scanCamCapture(auto) {
     showLoader();
     await new Promise(r => setTimeout(r, 30));
     try {
-        scanState.source = src;
-        const quad = scanResolveQuad(src, tracked, fresh);
+        scanState.source = finalSrc;
+        const quad = scanResolveQuad(finalSrc, tracked, finalDet);
         scanState.quad = quad || defaultQuad();
         drawScanPreview();
         if (auto && quad) await scanWarpToResult();
@@ -3969,6 +4749,15 @@ if (scanCamEl) {
     });
     if (scanCamTorch) {
         scanCamTorch.addEventListener('click', async () => {
+            // Pas de lampe mais éclair à la prise de vue : simple préférence
+            if (scanCam.photoFlash && !scanCam.torchSupported) {
+                scanCam.torchWanted = !scanCam.torchWanted;
+                try { localStorage.setItem('scanCamTorch', scanCam.torchWanted ? 'on' : 'off'); } catch (e) { /* ignoré */ }
+                scanCam.notice = { text: scanCam.torchWanted ? 'Flash au moment de la photo' : 'Flash désactivé', until: performance.now() + 2500 };
+                scanCamUpdateStatus();
+                scanCamTorchUI();
+                return;
+            }
             const want = !scanCam.torchOn;
             scanCam.torchWanted = want;
             try { localStorage.setItem('scanCamTorch', want ? 'on' : 'off'); } catch (e) { /* ignoré */ }
@@ -4311,8 +5100,9 @@ function warpDocument(srcCanvas, quadNorm) {
     if (Math.abs(ratio - A4) / A4 < 0.08) outH = Math.round(outW * A4);
     else if (Math.abs(1 / ratio - A4) / A4 < 0.08) outW = Math.round(outH * A4);
 
-    // Plafonner la sortie
-    const cap = 2400;
+    // Plafonner la sortie (~260 dpi pour un A4 : net, et supportable par la
+    // mémoire d'un téléphone pendant les filtres)
+    const cap = 3000;
     const cs = Math.min(1, cap / Math.max(outW, outH));
     outW = Math.max(8, Math.round(outW * cs));
     outH = Math.max(8, Math.round(outH * cs));
@@ -4582,12 +5372,13 @@ function enhanceBW(canvas) {
 
     // Images intégrales (somme et somme des carrés)
     const W = w + 1;
-    const sat = new Float64Array(W * (h + 1));
+    // (somme en entiers 32 bits : ≤ 255 × 9 Mpx, tient ; carrés en double)
+    const sat = new Uint32Array(W * (h + 1));
     const sat2 = new Float64Array(W * (h + 1));
     for (let y = 1; y <= h; y++) {
         let rowSum = 0, rowSum2 = 0;
         for (let x = 1; x <= w; x++) {
-            const g = gray[(y - 1) * w + (x - 1)];
+            const g = Math.round(gray[(y - 1) * w + (x - 1)]);
             rowSum += g; rowSum2 += g * g;
             sat[y * W + x] = sat[(y - 1) * W + x] + rowSum;
             sat2[y * W + x] = sat2[(y - 1) * W + x] + rowSum2;

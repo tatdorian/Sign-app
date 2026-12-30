@@ -253,10 +253,29 @@
                             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1.5"/></svg>
                             <span>Forme</span>
                         </button>
-                        <button class="ed-tool" data-ed-tool="whiteout" title="Cacher / recouvrir">
+                        <button class="ed-tool" data-ed-tool="whiteout" title="Recouvrir (prend la couleur du fond)">
                             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="8" rx="1.5"/><path d="M3 12h18"/></svg>
                             <span>Cache</span>
                         </button>
+                        <button class="ed-tool" data-ed-tool="erase" title="Gomme : glisser sur une zone pour retirer le texte du PDF">
+                            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3a1 1 0 0 1 0-1.4l9.6-9.6a1 1 0 0 1 1.4 0l5.6 5.6a1 1 0 0 1 0 1.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
+                            <span>Gomme</span>
+                        </button>
+                    </div>
+                    <div class="editor-actions">
+                        <button class="ed-action" id="ed-undo" title="Annuler (Ctrl+Z)" disabled>
+                            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            <span>Annuler</span>
+                        </button>
+                        <button class="ed-action" id="ed-redo" title="Rétablir (Ctrl+Maj+Z)" disabled>
+                            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+                            <span>Rétablir</span>
+                        </button>
+                        <button class="ed-action" id="ed-add-pages" title="Ajouter les pages d'un autre PDF ou des images">
+                            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 12v6M9 15h6"/></svg>
+                            <span>Ajouter des pages</span>
+                        </button>
+                        <input type="file" id="ed-add-pages-input" accept="application/pdf,image/*" multiple hidden>
                     </div>
                     <div class="editor-format" id="editor-format" style="display:none">
                         <div class="ed-colors" id="ed-colors">
@@ -271,13 +290,19 @@
                             <span>Taille</span>
                             <input type="range" id="ed-font-size" min="10" max="72" value="18" step="1">
                         </label>
+                        <select class="ed-font-family" id="ed-font-family" title="Police du texte ajouté">
+                            <option value="Helvetica">Sans</option>
+                            <option value="Times">Serif</option>
+                            <option value="Courier">Mono</option>
+                        </select>
                         <button class="ed-format-btn" id="ed-bold" title="Gras"><strong>B</strong></button>
+                        <button class="ed-format-btn" id="ed-italic" title="Italique"><em style="font-family:serif">I</em></button>
                         <button class="ed-format-btn ed-delete" id="ed-delete" title="Supprimer">
                             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
                         </button>
                     </div>
                     <button class="editor-clear" id="editor-clear">Tout effacer</button>
-                    <p class="editor-hint">« Modifier texte » : les textes du PDF sont surlignés — cliquez sur une ligne pour la réécrire. Les autres outils s'appliquent d'un clic sur le document. Double-clic pour rééditer un texte ajouté.</p>
+                    <p class="editor-hint">« Modifier texte » : cliquez sur une ligne du PDF pour la réécrire (même police, sans cache visible), glissez-la pour la déplacer. « Gomme » : glissez sur une zone pour en retirer le texte. Chaque page a ses outils (pivoter, déplacer, supprimer, insérer). Double-clic pour rééditer un texte ajouté.</p>
                     <input type="file" id="editor-image-input" accept="image/*" hidden>
                 </div>
 
@@ -555,7 +580,7 @@
         </main>
 
         <footer>
-            <p>&copy; 2026 Application de signature <span class="app-version">v1.0.6</span></p>
+            <p>&copy; 2026 Application de signature <span class="app-version">v1.1.0</span></p>
         </footer>
     </div>
 
@@ -606,6 +631,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <script src="scan-detect.js"></script>
+    <script src="pdf-edit.js"></script>
     <script src="app.js"></script>
 
     <!-- ============================================

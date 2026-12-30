@@ -1422,6 +1422,116 @@ input[type="range"]::-moz-range-thumb {
 }
 .editor-hint { font-size: .74em; color: var(--label-3); }
 
+/* Annuler / Rétablir / Ajouter des pages */
+.editor-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ed-action {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 11px;
+    background: var(--bg-card);
+    border: 1px solid var(--separator);
+    border-radius: var(--r-sm);
+    color: var(--label);
+    font-family: inherit; font-size: .78em; font-weight: 600;
+    cursor: pointer;
+}
+.ed-action:disabled { opacity: .4; cursor: default; }
+.ed-action:not(:disabled):hover { border-color: var(--separator-strong); }
+.ed-font-family {
+    height: 32px; padding: 0 8px;
+    border-radius: var(--r-sm);
+    border: none; background: var(--bg-input); color: var(--label);
+    font-family: inherit; font-size: .82em; font-weight: 600;
+}
+
+/* Édition en place d'une ligne du PDF (réécrite dans le PDF à la validation) */
+.ed-line-editor {
+    position: absolute;
+    z-index: 12;
+    pointer-events: auto;
+}
+.ed-line-content {
+    white-space: pre;
+    outline: 2px solid var(--blue);
+    outline-offset: 1px;
+    border-radius: 2px;
+    padding: 0;
+    cursor: text;
+    caret-color: var(--blue);
+}
+.ed-line-pop .ed-line-content {
+    background: var(--bg-card);
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    box-shadow: var(--shadow);
+    line-height: 1.3;
+}
+.ed-line-bar {
+    position: absolute;
+    bottom: calc(100% + 6px); left: 0;
+    display: flex; gap: 4px;
+    background: var(--bg-card);
+    border-radius: 999px;
+    padding: 3px;
+    box-shadow: 0 4px 14px rgba(0,0,0,.18);
+    line-height: 0;
+}
+.ed-line-bar button {
+    width: 28px; height: 28px;
+    border: none; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    background: var(--bg-input); color: var(--label);
+}
+.ed-line-bar .ed-lb-ok { background: var(--blue); color: #fff; }
+.ed-line-bar .ed-lb-del { color: var(--red); }
+
+/* Déplacement d'une ligne : aperçu qui suit le doigt */
+.ed-line-ghost {
+    position: absolute;
+    z-index: 11;
+    pointer-events: none;
+    outline: 1.5px dashed var(--blue);
+    background: rgba(255,255,255,.6);
+    box-shadow: 0 6px 18px rgba(0,0,0,.18);
+}
+.edit-text-target.ed-target-moving { opacity: .35; }
+.edit-text-target.ed-target-fallback { border-color: rgba(255,149,0,.7); background: rgba(255,149,0,.08); }
+
+/* Gomme : rectangle de sélection */
+.ed-erase-rect {
+    position: absolute;
+    z-index: 11;
+    pointer-events: none;
+    border: 1.5px dashed var(--red);
+    background: rgba(255,59,48,.10);
+}
+.editor-mode.editor-add-mode .pdf-page-canvas { touch-action: none; }
+
+/* Outils de page (service Éditeur) */
+.ed-page-tools {
+    position: absolute;
+    top: 8px; right: 8px;
+    display: none;
+    gap: 4px;
+    padding: 4px;
+    background: rgba(255,255,255,.94);
+    border-radius: 999px;
+    box-shadow: 0 2px 10px rgba(0,0,0,.18);
+    z-index: 10;
+    line-height: 0;
+}
+.view-editor .editor-mode .ed-page-tools,
+.view-editor .ed-page-tools { display: flex; }
+.ed-page-btn {
+    width: 30px; height: 30px;
+    border: none; border-radius: 50%;
+    background: transparent; color: #1f2937;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer;
+}
+.ed-page-btn:hover { background: rgba(124,58,237,.12); color: #7C3AED; }
+.ed-page-btn.ed-page-del { color: #dc2626; }
+
 /* Overlay et éléments d'édition */
 .editor-overlay {
     position: absolute; top: 0; left: 0;
@@ -1435,28 +1545,6 @@ input[type="range"]::-moz-range-thumb {
 .editor-mode.editor-add-mode .pdf-page-canvas,
 .editor-mode.editor-add-mode .document-preview { cursor: crosshair; }
 .editor-mode.editor-edittext-mode .pdf-page-canvas { cursor: text; }
-
-/* Édition d'un texte déjà présent dans le PDF */
-.editor-el-existing {
-    outline: 1px dashed rgba(124,58,237,.4);
-    outline-offset: 0;
-}
-
-/* Vue "diff" d'une ligne validée : seul le segment modifié reste couvert */
-.editor-el .ed-diff-suffix {
-    position: absolute;
-    top: 0;
-    background: #ffffff;
-    white-space: pre;
-    line-height: inherit;
-    pointer-events: none;
-    display: inline-block;
-}
-.editor-el.ed-committed { border-color: transparent; }
-.editor-el.ed-committed:hover,
-.editor-el.ed-committed.selected {
-    border-color: var(--blue);
-}
 
 /* Cibles cliquables sur les lignes de texte du PDF (mode Modifier texte) */
 .edit-text-target {
